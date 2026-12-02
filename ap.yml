@@ -1,0 +1,527 @@
+# amproam access point on a Raspberry Pi: WPA2-Enterprise (EAP-TLS) against the amproam RADIUS servers.
+#
+# Run from the PC, ONE machine per run (-K asks for one sudo password, and they differ per machine):
+#   ansible-playbook -i inventory.ini ap.yml -K -l radius1.example.org    RADIUS server: learn all access points
+#   ansible-playbook -i inventory.ini ap.yml -K -l pi1.example.org         one access point
+# Do the RADIUS servers first when a new access point is added to the inventory.
+#   add --check --diff to see what would change without changing anything
+#
+# What it does on each Pi in [amproam_aps]:
+#   - refuses to touch the Wi-Fi interface if it is in use (e.g. Wi-Fi uplink), unless ap_take_over=true
+#   - NetworkManager leaves the interface alone (by MAC address; the NM profile itself is kept)
+#   - hostapd@<iface>: SSID, WPA2-EAP, all RADIUS servers in [radius_servers] (in that order = failover),
+#     clients can't reach each other (ap_isolate)
+#   - dnsmasq gives clients <ap_net>.50-200 and DNS, only on the Wi-Fi interface (never an open resolver)
+#   - own nftables tables (does NOT touch the Pi's other firewall rules):
+#       Wi-Fi clients -> the Pi itself: only DHCP, DNS, ping
+#       Wi-Fi clients -> Internet: only out through the uplink, with NAT
+#       if the Pi did not forward traffic before, nothing else is forwarded now either
+# What it does on each server in [radius_servers]:
+#   - one client file per access point in /etc/freeradius/3.0/clients.d/ (secret from credentials/)
+#   - ufw: RADIUS (udp 1812) allowed from the access point's address
+#
+# Per-Pi variables (inventory.ini):
+#   ap_iface       Wi-Fi interface for the access point (default wlan0 = built-in)
+#   ap_ssid        SSID (default amproam). Do NOT use "eduroam" before eduroam is live.
+#   ap_channel     2.4 GHz channel (default 6)
+#   ap_net         first three octets of the client network /24, with NAT (default 192.168.77)
+#   ap_uplink      uplink interface (default: the interface of the default route)
+#   ap_take_over   true = take the interface even if NetworkManager is using it (default false)
+#   ap_wifi_cleanup  true = remove the Pi's existing Wi-Fi client setup first (implies ap_take_over):
+#                  AccessPopup timer, NetworkManager Wi-Fi profiles (except amproam*), wpa_supplicant@<iface>,
+#                  dhcpcd's use of <iface>, a plain hostapd.service. Backup first: /root/amproam-wifi-backup.tgz (root only).
+#   ap_zabbix_server  if set: install the Zabbix agent, answering only this server (e.g. 192.0.2.10);
+#                  the agent's Hostname is the short host name (= the host name to use in Zabbix)
+#   ap_ip          address the Pi sends RADIUS from (default: the host name's IPv4 address in DNS;
+#                  the access point play checks that it matches the Pi's own address)
+#
+# The RADIUS secret per access point is generated once on the PC in credentials/<host>/radius
+# (never shown, never committed).
+
+- name: RADIUS servers know the access points
+  hosts: radius_servers
+  become: true
+  vars:
+    clients_dir: /etc/freeradius/3.0/clients.d
+  tasks:
+    - name: Address of each access point (inventory ap_ip, else DNS)
+      ansible.builtin.set_fact:
+        ap_addr: "{{ ap_addr | default({}) | combine({item: (hostvars[item].ap_ip | default(lookup('ansible.builtin.pipe', 'getent ahostsv4 ' ~ item ~ ' | head -n 1 | cut -d\" \" -f1'), true))}) }}"
+      loop: "{{ groups['amproam_aps'] }}"
+
+    - name: Every access point has an address
+      ansible.builtin.assert:
+        that: ap_addr[item] is match('^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')
+        fail_msg: "No IPv4 address for {{ item }} - set ap_ip in the inventory"
+      loop: "{{ groups['amproam_aps'] }}"
+
+    - name: Directory for one client file per access point
+      ansible.builtin.file:
+        path: "{{ clients_dir }}"
+        state: directory
+        owner: root
+        group: freerad
+        mode: "0750"
+
+    - name: clients.conf includes that directory
+      ansible.builtin.lineinfile:
+        path: /etc/freeradius/3.0/clients.conf
+        line: "$INCLUDE clients.d/"
+        insertafter: EOF
+      notify: Check and restart FreeRADIUS
+
+    - name: One client per access point
+      ansible.builtin.copy:
+        dest: "{{ clients_dir }}/{{ item.split('.')[0] }}.conf"
+        owner: root
+        group: freerad
+        mode: "0640"
+        content: |
+          # amproam access point {{ item }} - written by ap.yml (amproam-ap)
+          client {{ item.split('.')[0] }} {
+          	ipaddr = {{ ap_addr[item] }}
+          	secret = {{ lookup('ansible.builtin.password', 'credentials/' ~ item ~ '/radius', chars=['hexdigits'], length=48) | lower }}
+          	shortname = {{ item.split('.')[0] }}
+          	require_message_authenticator = yes
+          }
+      loop: "{{ groups['amproam_aps'] }}"
+      loop_control:
+        label: "{{ item }} ({{ ap_addr[item] }})"
+      no_log: true
+      notify: Check and restart FreeRADIUS
+
+    - name: Firewall lets the access points send RADIUS
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ ap_addr[item] }}"
+        port: "1812"
+        proto: udp
+        comment: "RADIUS from amproam AP {{ item.split('.')[0] }}"
+      loop: "{{ groups['amproam_aps'] }}"
+
+  handlers:
+    - name: Check and restart FreeRADIUS
+      ansible.builtin.shell: freeradius -XC > /root/amproam/ap-yml-check.log 2>&1 && systemctl restart freeradius
+      changed_when: true
+
+- name: amproam access point
+  hosts: amproam_aps
+  become: true
+  vars:
+    # Defaults via default() so that inventory host variables win
+    iface: "{{ ap_iface | default('wlan0') }}"
+    ssid: "{{ ap_ssid | default('amproam') }}"
+    channel: "{{ ap_channel | default(6) }}"
+    net: "{{ ap_net | default('192.168.77') }}"
+    uplink: "{{ ap_uplink | default(ansible_default_ipv4.interface) }}"
+    wifi_cleanup: "{{ ap_wifi_cleanup | default(false) | bool }}"
+    zabbix_server: "{{ ap_zabbix_server | default('') }}"
+    take_over: "{{ (ap_take_over | default(false) | bool) or (ap_wifi_cleanup | default(false) | bool) }}"
+    nas_ip: "{{ ansible_default_ipv4.address }}"
+    shortname: "{{ inventory_hostname.split('.')[0] }}"
+    radius_secret: "{{ lookup('ansible.builtin.password', 'credentials/' ~ inventory_hostname ~ '/radius', chars=['hexdigits'], length=48) | lower }}"
+    radius_servers: "{{ groups['radius_servers'] }}"
+    nft_table: "amproam_{{ iface | regex_replace('[^A-Za-z0-9_]', '_') }}"
+
+  tasks:
+    # ---------- Checks before touching anything ----------
+    - name: The Wi-Fi interface exists
+      ansible.builtin.assert:
+        that: iface in ansible_interfaces
+        fail_msg: "No interface {{ iface }} on {{ inventory_hostname }} (has: {{ ansible_interfaces | join(', ') }})"
+
+    - name: The Pi sends RADIUS from the address the RADIUS servers expect
+      ansible.builtin.assert:
+        that: nas_ip == (ap_ip | default(lookup('ansible.builtin.pipe', 'getent ahostsv4 ' ~ inventory_hostname ~ ' | head -n 1 | cut -d" " -f1'), true))
+        fail_msg: "{{ inventory_hostname }} has {{ nas_ip }} but DNS/ap_ip says otherwise - set ap_ip in the inventory"
+
+    - name: The uplink is not the Wi-Fi interface
+      ansible.builtin.assert:
+        that: uplink != iface
+        fail_msg: "{{ iface }} is the default-route interface (uplink) - can't turn it into an access point"
+
+    - name: Which radio is {{ iface }}
+      ansible.builtin.command: iw dev {{ iface }} info
+      register: iwdev
+      changed_when: false
+
+    - name: Which driver does the radio use
+      ansible.builtin.shell: basename "$(readlink -f /sys/class/net/{{ iface }}/device/driver)"
+      register: wifi_driver
+      changed_when: false
+
+    - name: Can the radio be an access point
+      ansible.builtin.shell: iw phy phy{{ iwdev.stdout | regex_search('wiphy (\d+)', '\1') | first }} info | grep -qE '^\s+\* AP$'
+      changed_when: false
+
+    # ---------- Optional: remove an existing Wi-Fi client setup (ap_wifi_cleanup) ----------
+    - name: Back up the Wi-Fi setup before cleaning up (once, root only)
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        tar -czf /root/amproam-wifi-backup.tgz --ignore-failed-read \
+          /etc/NetworkManager/system-connections /etc/wpa_supplicant /etc/dhcpcd.conf /etc/hostapd 2>/dev/null || true
+        test -s /root/amproam-wifi-backup.tgz
+      args:
+        creates: /root/amproam-wifi-backup.tgz
+      when: wifi_cleanup
+
+    - name: Stop other Wi-Fi managers (AccessPopup timer, wpa_supplicant@{{ iface }}, plain hostapd.service)
+      ansible.builtin.shell: |
+        for u in AccessPopup.timer AccessPopup.service wpa_supplicant@{{ iface }}.service hostapd.service; do
+          if systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null; then
+            systemctl disable --now "$u" && echo "disabled $u"
+          fi
+        done
+      register: unit_cleanup
+      changed_when: unit_cleanup.stdout | length > 0
+      when: wifi_cleanup
+
+    - name: Remove NetworkManager Wi-Fi profiles (not amproam*)
+      ansible.builtin.shell: |
+        command -v nmcli >/dev/null || exit 0
+        nmcli -t -f UUID,NAME,TYPE con show | awk -F: '$3=="802-11-wireless" && $2 !~ /^amproam/ {print $1 " " $2}' |
+        while read -r uuid name; do nmcli con delete uuid "$uuid" >/dev/null && echo "deleted NM profile: $name"; done
+      register: nm_cleanup
+      changed_when: nm_cleanup.stdout | length > 0
+      when: wifi_cleanup
+
+    - name: Is dhcpcd configured on this Pi
+      ansible.builtin.stat:
+        path: /etc/dhcpcd.conf
+      register: dhcpcd_conf
+      when: wifi_cleanup
+
+    - name: dhcpcd (older Raspberry Pi OS) leaves {{ iface }} alone
+      ansible.builtin.lineinfile:
+        path: /etc/dhcpcd.conf
+        line: "denyinterfaces {{ iface }}    # amproam access point (ap.yml)"
+        regexp: '^denyinterfaces {{ iface }}\b'
+      when: wifi_cleanup and dhcpcd_conf.stat.exists
+      register: dhcpcd_cleanup
+
+    - name: Restart dhcpcd if it was changed and is running
+      ansible.builtin.shell: systemctl is-active --quiet dhcpcd && systemctl restart dhcpcd || true
+      when: dhcpcd_cleanup is changed
+
+    - name: Is NetworkManager using {{ iface }}
+      ansible.builtin.shell: |
+        command -v nmcli >/dev/null || { echo none; exit 0; }
+        nmcli -t -f DEVICE,STATE dev | awk -F: -v d="{{ iface }}" '$1==d {print $2}'
+      register: nm_state
+      changed_when: false
+
+    - name: Stop if the interface is in use
+      ansible.builtin.assert:
+        that: take_over or nm_state.stdout not in ['connected', 'connecting']
+        fail_msg: >-
+          NetworkManager has {{ iface }} {{ nm_state.stdout }} on {{ inventory_hostname }} (Wi-Fi uplink?).
+          Set ap_take_over=true for this host if it may be used as an access point.
+
+    # Judged by the Pi's sysctl config files, not the running value: a NetworkManager 'shared' hotspot
+    # (e.g. AccessPopup) turns forwarding on at runtime without the Pi being meant to route.
+    - name: Was forwarding configured on before (first run only)
+      ansible.builtin.shell: |
+        mkdir -p -m 700 /etc/amproam
+        if [ ! -f /etc/amproam/forward-before ]; then
+          if grep -hsE '^\s*net\.ipv4\.ip_forward\s*=\s*1' /etc/sysctl.conf $(ls /etc/sysctl.d/*.conf 2>/dev/null | grep -v 90-amproam.conf) >/dev/null; then
+            echo 1 > /etc/amproam/forward-before
+          else
+            echo 0 > /etc/amproam/forward-before
+          fi
+        fi
+        cat /etc/amproam/forward-before
+      register: forward_before
+      changed_when: false
+
+    # ---------- NetworkManager, rfkill ----------
+    # NetworkManager does not drop an existing Wi-Fi connection when a device becomes unmanaged,
+    # so disconnect first (the profile is kept, it just isn't used on this interface any more).
+    - name: Disconnect the interface from its Wi-Fi network (ap_take_over)
+      ansible.builtin.command: nmcli device disconnect {{ iface }}
+      when: take_over and nm_state.stdout in ['connected', 'connecting']
+
+    - name: Old name of the NetworkManager file (first version of ap.yml) is gone
+      ansible.builtin.file:
+        path: /etc/NetworkManager/conf.d/90-amproam-ap.conf
+        state: absent
+      when: nm_state.stdout != 'none'
+      register: nm_old
+
+    # 99- so it is read AFTER other conf.d files; += adds to (does not replace) their unmanaged-devices
+    - name: NetworkManager leaves the access point interface alone
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/99-amproam-ap.conf
+        mode: "0644"
+        content: |
+          # amproam access point ({{ iface }}) - written by ap.yml (amproam-ap)
+          [keyfile]
+          unmanaged-devices+=mac:{{ ansible_facts[iface].macaddress }}
+      when: nm_state.stdout != 'none'
+      register: nm_conf
+      notify: Restart hostapd
+
+    - name: Reload NetworkManager
+      ansible.builtin.systemd_service:
+        name: NetworkManager
+        state: reloaded
+      when: nm_conf is changed or nm_old is changed
+
+    - name: NetworkManager really leaves {{ iface }} alone now
+      ansible.builtin.shell: |
+        sleep 2
+        nmcli -t -f DEVICE,STATE dev | awk -F: -v d="{{ iface }}" '$1==d {print $2}'
+      register: nm_after
+      changed_when: false
+      failed_when: nm_after.stdout != 'unmanaged'
+      when: nm_state.stdout != 'none'
+
+    - name: Wi-Fi not blocked by rfkill
+      ansible.builtin.command: rfkill unblock wifi
+      changed_when: false
+
+    # ---------- dnsmasq (config BEFORE install, so it never answers on other interfaces) ----------
+    - name: dnsmasq config for the Wi-Fi clients
+      ansible.builtin.copy:
+        dest: "/etc/dnsmasq.d/amproam-{{ iface }}.conf"
+        mode: "0644"
+        content: |
+          # amproam access point - written by ap.yml (amproam-ap)
+          interface={{ iface }}
+          except-interface=lo
+          bind-dynamic
+          dhcp-range={{ net }}.50,{{ net }}.200,255.255.255.0,12h
+          dhcp-option=option:router,{{ net }}.1
+          dhcp-option=option:dns-server,{{ net }}.1
+          dhcp-authoritative
+          log-dhcp
+      notify: Restart dnsmasq
+
+    - name: Install hostapd, dnsmasq, nftables, iw
+      ansible.builtin.apt:
+        name: [hostapd, dnsmasq, nftables, iw]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    # ---------- hostapd ----------
+    - name: hostapd config
+      ansible.builtin.copy:
+        dest: "/etc/hostapd/{{ iface }}.conf"
+        mode: "0600"
+        content: |
+          # amproam access point - written by ap.yml (amproam-ap)
+          interface={{ iface }}
+          driver=nl80211
+          ctrl_interface=/run/hostapd
+          ssid={{ ssid }}
+          country_code=SE
+          ieee80211d=1
+          hw_mode=g
+          channel={{ channel }}
+          ieee80211n=1
+          wmm_enabled=1
+          auth_algs=1
+          # Wi-Fi clients cannot reach each other directly
+          ap_isolate=1
+
+          # WPA2-Enterprise (802.1X), EAP-TLS checked by the amproam RADIUS servers
+          wpa=2
+          wpa_key_mgmt=WPA-EAP
+          rsn_pairwise=CCMP
+          ieee8021x=1
+          eapol_version=2
+          {% if wifi_driver.stdout == 'brcmfmac' %}
+          # brcmfmac (Pi built-in Wi-Fi) firmware sets the pre-authentication flag in the beacon's RSN IE;
+          # hostapd must send the same in 4-way handshake message 3, or clients disconnect
+          # ("IE in 3/4 msg does not match with IE in Beacon/ProbeResp", reason 17)
+          rsn_preauth=1
+          {% endif %}
+          own_ip_addr={{ nas_ip }}
+          nas_identifier={{ shortname }}
+          {% for r in radius_servers %}
+          auth_server_addr={{ lookup('ansible.builtin.pipe', 'getent ahostsv4 ' ~ r ~ ' | head -n 1 | cut -d" " -f1') }}
+          auth_server_port=1812
+          auth_server_shared_secret={{ radius_secret }}
+          {% endfor %}
+
+          logger_syslog=-1
+          logger_syslog_level=2
+      no_log: true
+      notify: Restart hostapd
+
+    - name: Directory for the hostapd@{{ iface }} drop-in
+      ansible.builtin.file:
+        path: "/etc/systemd/system/hostapd@{{ iface }}.service.d"
+        state: directory
+        mode: "0755"
+
+    - name: Address on the Wi-Fi interface whenever hostapd starts
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/hostapd@{{ iface }}.service.d/amproam-ip.conf"
+        mode: "0644"
+        content: |
+          # amproam access point - written by ap.yml (amproam-ap)
+          [Service]
+          # remove addresses left from earlier use of the interface (e.g. a Wi-Fi uplink)
+          ExecStartPre=/usr/sbin/ip -4 addr flush dev %i
+          ExecStartPost=/usr/sbin/ip addr replace {{ net }}.1/24 dev %i
+      notify: Restart hostapd
+
+    - name: hostapd@{{ iface }} starts at boot (and whenever the interface appears)
+      ansible.builtin.systemd_service:
+        name: "hostapd@{{ iface }}"
+        enabled: true
+        daemon_reload: true
+
+    # ---------- Firewall (own tables only) + forwarding ----------
+    - name: Firewall rules for the Wi-Fi clients
+      ansible.builtin.copy:
+        dest: "/etc/amproam/{{ nft_table }}.nft"
+        mode: "0600"
+        content: |
+          # amproam access point - written by ap.yml (amproam-ap). Own tables only: other rules are untouched.
+          table inet {{ nft_table }}
+          delete table inet {{ nft_table }}
+          table inet {{ nft_table }} {
+              chain input {
+                  type filter hook input priority filter - 1; policy accept;
+                  iifname "{{ iface }}" ct state established,related accept
+                  iifname "{{ iface }}" udp dport { 53, 67 } accept
+                  iifname "{{ iface }}" tcp dport 53 accept
+                  iifname "{{ iface }}" icmp type echo-request accept
+                  iifname "{{ iface }}" drop
+              }
+              chain forward {
+                  type filter hook forward priority filter - 1; policy accept;
+                  iifname "{{ iface }}" oifname "{{ uplink }}" ip saddr {{ net }}.0/24 accept
+                  oifname "{{ iface }}" ct state established,related accept
+                  iifname "{{ iface }}" drop
+                  oifname "{{ iface }}" drop
+          {% if forward_before.stdout == '0' %}
+                  # forwarding was off on this Pi before the access point: nothing else is forwarded
+                  drop
+          {% endif %}
+              }
+          }
+          table ip {{ nft_table }}_nat
+          delete table ip {{ nft_table }}_nat
+          table ip {{ nft_table }}_nat {
+              chain postrouting {
+                  type nat hook postrouting priority srcnat; policy accept;
+                  oifname "{{ uplink }}" ip saddr {{ net }}.0/24 masquerade
+              }
+          }
+        validate: nft -c -f %s
+      notify: Load firewall
+
+    - name: Load the firewall rules at boot
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/amproam-firewall@.service
+        mode: "0644"
+        content: |
+          # amproam access point - written by ap.yml (amproam-ap)
+          [Unit]
+          Description=amproam access point firewall (%i)
+          Wants=network-pre.target
+          After=nftables.service
+          Before=network-pre.target hostapd@%i.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/amproam/amproam_%i.nft
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Load firewall
+
+    - name: Firewall service enabled
+      ansible.builtin.systemd_service:
+        name: "amproam-firewall@{{ iface }}"
+        enabled: true
+        daemon_reload: true
+
+    - name: IPv4 forwarding on
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: "1"
+        sysctl_file: /etc/sysctl.d/90-amproam.conf
+        reload: true
+
+    # ---------- Optional: Zabbix agent (ap_zabbix_server) ----------
+    - name: Install the Zabbix agent
+      ansible.builtin.apt:
+        name: zabbix-agent
+        state: present
+      when: zabbix_server | length > 0
+
+    - name: Zabbix agent answers only the Zabbix server, under the short host name
+      ansible.builtin.lineinfile:
+        path: /etc/zabbix/zabbix_agentd.conf
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: Server, value: "{{ zabbix_server }}" }
+        - { key: ServerActive, value: "{{ zabbix_server }}" }
+        - { key: Hostname, value: "{{ shortname }}" }
+      when: zabbix_server | length > 0
+      notify: Restart Zabbix agent
+
+    - name: Zabbix agent starts at boot
+      ansible.builtin.systemd_service:
+        name: zabbix-agent
+        enabled: true
+        state: started
+      when: zabbix_server | length > 0
+
+    - name: dnsmasq starts at boot
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        enabled: true
+
+  handlers:
+    - name: Load firewall
+      ansible.builtin.systemd_service:
+        name: "amproam-firewall@{{ iface }}"
+        state: restarted
+        daemon_reload: true
+
+    - name: Restart hostapd
+      ansible.builtin.systemd_service:
+        name: "hostapd@{{ iface }}"
+        state: restarted
+        daemon_reload: true
+
+    - name: Restart Zabbix agent
+      ansible.builtin.systemd_service:
+        name: zabbix-agent
+        state: restarted
+
+    - name: Restart dnsmasq
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        state: restarted
+
+  post_tasks:
+    - name: Check - access point is up
+      ansible.builtin.shell: |
+        sleep 3
+        systemctl is-active hostapd@{{ iface }} dnsmasq amproam-firewall@{{ iface }}
+        iw dev {{ iface }} info | grep -E 'type|ssid|channel'
+        ip -4 -br addr show {{ iface }}
+        echo "RADIUS servers in hostapd config: $(grep -c '^auth_server_addr=' /etc/hostapd/{{ iface }}.conf)"
+        {% if zabbix_server | length > 0 %}echo "zabbix-agent: $(systemctl is-active zabbix-agent), $(grep -E '^(Server|Hostname)=' /etc/zabbix/zabbix_agentd.conf | tr '\n' ' ')"{% endif %}
+      register: check
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ check.stdout_lines }}"
+
+    - name: The interface really is an access point with the right SSID
+      ansible.builtin.assert:
+        that:
+          - "'type AP' in check.stdout"
+          - "('ssid ' ~ ssid) in check.stdout"
+        fail_msg: "{{ iface }} is not an access point for {{ ssid }} - see the result above and: journalctl -u hostapd@{{ iface }}"

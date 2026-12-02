@@ -1,0 +1,402 @@
+# amproam RADIUS server (FreeRADIUS 3, EAP-TLS only) on Ubuntu 24.04 / Debian 12+.
+#
+# Run from the PC, ONE server per run (-K asks for one sudo password):
+#   ansible-playbook -i inventory.ini radius.yml -K -l radius1.example.org --check --diff   (preview)
+#   ansible-playbook -i inventory.ini radius.yml -K -l radius1.example.org
+# Then run ap.yml for the same server, so it learns the access points (clients.d/).
+#
+# Certificates: the CA certificate, the server certificate and its key are NOT kept on the PC.
+# Before the first run on a NEW server, copy the bundle from a working server through the PC
+# (scp -3, never stored on the PC) to the new server's home directory as amproam-radius-bundle.tar;
+# the playbook unpacks it to /root/amproam/amproam-radius-bundle and deletes the .tar.
+# The bundle holds ca.pem, server.pem, server.key and a test client (client.pem/.key) for the checks.
+#
+# What it does:
+#   - ufw: incoming blocked except SSH (anywhere), RADIUS udp 1812 from the eduroam national
+#     servers (looked up now, IPv4 + IPv6) and the Zabbix agent port from the Zabbix server
+#   - freeradius, freeradius-utils, eapoltest; localhost secret "testing123" replaced by a random one
+#     (stays on the server: /root/amproam/radius-localhost.secret)
+#   - certificates in /etc/freeradius/3.0/certs/amproam (root:freerad 640)
+#   - EAP: only EAP-TLS (PEAP, TTLS, MD5 ... are refused)
+#   - clients.d/ included (ap.yml writes one file per access point there)
+#   - login log /var/log/amproam/auth.log: one line per accept/reject, UTC, monthly, 6 kept
+#   - Zabbix agent 7.0 from the official Zabbix repository, answering only the Zabbix server
+#   - checks at the end with eapol_test: test cert ACCEPTED, no cert REJECTED, PEAP refused
+#
+# Variables (inventory, [radius_servers:vars] or per host):
+#   radius_eduroam_servers   national eduroam RADIUS servers (default: r1.eduroam.se r2.eduroam.se)
+#   radius_zabbix_server     Zabbix server address (default: none = no agent)
+
+- name: amproam RADIUS server
+  hosts: radius_servers
+  become: true
+  vars:
+    fr: /etc/freeradius/3.0
+    d: /root/amproam
+    bundle: /root/amproam/amproam-radius-bundle
+    shortname: "{{ inventory_hostname.split('.')[0] }}"
+    eduroam_servers: "{{ radius_eduroam_servers | default('r1.eduroam.se r2.eduroam.se') }}"
+    zabbix_server: "{{ radius_zabbix_server | default('') }}"
+    eduroam_addrs: "{{ lookup('ansible.builtin.pipe', 'for h in ' ~ eduroam_servers ~ '; do getent ahosts $h | cut -d\" \" -f1; done | sort -u').split() }}"
+    distro_tag: "{{ 'ubuntu' ~ ansible_distribution_version if ansible_distribution == 'Ubuntu' else 'debian' ~ ansible_distribution_major_version }}"
+
+  tasks:
+    # ---------- Checks ----------
+    - name: Supported system
+      ansible.builtin.assert:
+        that: ansible_distribution in ['Ubuntu', 'Debian']
+        fail_msg: "Ubuntu or Debian only (this is {{ ansible_distribution }})"
+
+    - name: eduroam national servers were found in DNS
+      ansible.builtin.assert:
+        that: eduroam_addrs | length > 0
+        fail_msg: "Could not look up {{ eduroam_servers }} on the PC"
+
+    # ---------- Firewall (SSH allowed BEFORE ufw is switched on) ----------
+    - name: Install ufw
+      ansible.builtin.apt:
+        name: ufw
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: ufw allows SSH
+      community.general.ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+        comment: SSH
+
+    - name: ufw allows RADIUS from the eduroam national servers
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item }}"
+        port: "1812"
+        proto: udp
+        comment: RADIUS from Sunet eduroam
+      loop: "{{ eduroam_addrs }}"
+
+    - name: ufw allows the Zabbix agent from the Zabbix server
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ zabbix_server }}"
+        port: "10050"
+        proto: tcp
+        comment: Zabbix agent from production
+      when: zabbix_server | length > 0
+
+    - name: ufw on, everything else incoming blocked
+      community.general.ufw:
+        state: enabled
+        direction: incoming
+        policy: deny
+
+    # ---------- FreeRADIUS ----------
+    - name: Install FreeRADIUS and eapol_test
+      ansible.builtin.apt:
+        name: [freeradius, freeradius-utils, eapoltest]
+        state: present
+
+    - name: Working directory (root only)
+      ansible.builtin.file:
+        path: "{{ d }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Random secret for localhost tests (created once, never shown)
+      ansible.builtin.shell: |
+        umask 077
+        openssl rand -hex 24 > {{ d }}/radius-localhost.secret
+      args:
+        creates: "{{ d }}/radius-localhost.secret"
+
+    - name: The well-known default secret testing123 is replaced
+      ansible.builtin.shell: |
+        if grep -qE '^\s*secret\s*=\s*testing123\s*$' {{ fr }}/clients.conf; then
+          sed -i -E "s/^(\s*secret\s*=\s*)testing123\s*$/\1$(cat {{ d }}/radius-localhost.secret)/" {{ fr }}/clients.conf
+          echo replaced
+        fi
+      register: secret_replace
+      changed_when: "'replaced' in secret_replace.stdout"
+      notify: Check and restart FreeRADIUS
+
+    - name: clients.conf includes clients.d/ (one file per access point, written by ap.yml)
+      ansible.builtin.lineinfile:
+        path: "{{ fr }}/clients.conf"
+        line: "$INCLUDE clients.d/"
+        insertafter: EOF
+      notify: Check and restart FreeRADIUS
+
+    - name: Directory clients.d
+      ansible.builtin.file:
+        path: "{{ fr }}/clients.d"
+        state: directory
+        owner: root
+        group: freerad
+        mode: "0750"
+
+    # ---------- Certificates ----------
+    - name: Unpack a certificate bundle copied to the home directory (new server)
+      ansible.builtin.shell: |
+        set -e
+        tarball="$(getent passwd {{ ansible_user }} | cut -d: -f6)/amproam-radius-bundle.tar"
+        [ -f "$tarball" ] || exit 0
+        tar -C {{ d }} -xf "$tarball"
+        chown -R root:root {{ bundle }}; chmod 700 {{ bundle }}; chmod 600 {{ bundle }}/*
+        rm -f "$tarball"
+        echo unpacked
+      register: unpack
+      changed_when: "'unpacked' in unpack.stdout"
+
+    - name: The bundle is there
+      ansible.builtin.stat:
+        path: "{{ bundle }}/{{ item }}"
+      loop: [ca.pem, server.pem, server.key, client.pem, client.key]
+      register: bundle_files
+
+    - name: Stop if the bundle is missing
+      ansible.builtin.assert:
+        that: bundle_files.results | map(attribute='stat.exists') | min
+        fail_msg: >-
+          No certificate bundle in {{ bundle }}. Copy amproam-radius-bundle.tar from a working server
+          to this server's home directory with scp -3 (see the top of radius.yml) and run again.
+
+    - name: Certificate directory for FreeRADIUS
+      ansible.builtin.file:
+        path: "{{ fr }}/certs/amproam"
+        state: directory
+        owner: root
+        group: freerad
+        mode: "0750"
+
+    - name: CA certificate, server certificate and key for FreeRADIUS
+      ansible.builtin.copy:
+        src: "{{ bundle }}/{{ item }}"
+        dest: "{{ fr }}/certs/amproam/{{ item }}"
+        remote_src: true
+        owner: root
+        group: freerad
+        mode: "0640"
+      loop: [ca.pem, server.pem, server.key]
+      notify: Check and restart FreeRADIUS
+
+    # ---------- EAP-TLS only ----------
+    - name: EAP module with ONLY EAP-TLS
+      ansible.builtin.copy:
+        dest: "{{ fr }}/mods-available/eap"
+        owner: root
+        group: freerad
+        mode: "0640"
+        content: |
+          {% raw %}# amproam: EAP-TLS ONLY - written by radius.yml (amproam-ap)
+          # No other EAP methods are defined, so PEAP, TTLS, MD5 etc. are refused.
+          eap {
+          	default_eap_type = tls
+          	timer_expire = 60
+          	ignore_unknown_eap_types = no
+          	cisco_accounting_username_bug = no
+          	max_sessions = ${max_requests}
+
+          	tls-config tls-common {
+          		private_key_file = ${certdir}/amproam/server.key
+          		certificate_file = ${certdir}/amproam/server.pem
+          		# Only client certificates issued by this CA are accepted
+          		ca_file = ${certdir}/amproam/ca.pem
+          		cipher_list = "DEFAULT"
+          		cipher_server_preference = no
+          		tls_min_version = "1.2"
+          		tls_max_version = "1.2"
+          		cache {
+          			enable = no
+          		}
+          		verify {
+          		}
+          		ocsp {
+          			enable = no
+          		}
+          	}
+
+          	tls {
+          		tls = tls-common
+          	}
+          }{% endraw %}
+      notify: Check and restart FreeRADIUS
+
+    # ---------- Login log ----------
+    - name: Log directory
+      ansible.builtin.file:
+        path: /var/log/amproam
+        state: directory
+        owner: freerad
+        group: adm
+        mode: "0750"
+
+    - name: Log module (one line per login, UTC)
+      ansible.builtin.copy:
+        dest: "{{ fr }}/mods-available/amproam_authlog"
+        owner: root
+        group: freerad
+        mode: "0640"
+        content: |
+          {% raw %}# amproam - written by radius.yml (amproam-ap): one line per login (eduroam logging requirement)
+          # Time is UTC (FreeRADIUS runs with TZ=UTC, see /etc/systemd/system/freeradius.service.d/amproam-utc.conf)
+          linelog amproam_authlog {
+          	filename = /var/log/amproam/auth.log
+          	permissions = 0640
+          	reference = "messages.%{%{reply:Packet-Type}:-default}"
+          	messages {
+          		Access-Accept = "%S UTC result=ACCEPT user=\"%{User-Name}\" cert_cn=\"%{%{TLS-Client-Cert-Common-Name}:-%{session-state:TLS-Client-Cert-Common-Name}}\" cert_serial=\"%{%{TLS-Client-Cert-Serial}:-%{session-state:TLS-Client-Cert-Serial}}\" mac=\"%{Calling-Station-Id}\" ap=\"%{Called-Station-Id}\" nas=\"%{NAS-Identifier}\" nas_ip=\"%{%{NAS-IP-Address}:-%{Packet-Src-IP-Address}}\" client=\"%{client:shortname}\" operator=\"%{Operator-Name}\" cui=\"%{reply:Chargeable-User-Identity}\""
+          		Access-Reject = "%S UTC result=REJECT user=\"%{User-Name}\" cert_cn=\"%{%{TLS-Client-Cert-Common-Name}:-%{session-state:TLS-Client-Cert-Common-Name}}\" cert_serial=\"%{%{TLS-Client-Cert-Serial}:-%{session-state:TLS-Client-Cert-Serial}}\" mac=\"%{Calling-Station-Id}\" ap=\"%{Called-Station-Id}\" nas=\"%{NAS-Identifier}\" nas_ip=\"%{%{NAS-IP-Address}:-%{Packet-Src-IP-Address}}\" client=\"%{client:shortname}\" operator=\"%{Operator-Name}\" cui=\"%{reply:Chargeable-User-Identity}\" reason=\"%{Module-Failure-Message}\""
+          		default = "%S UTC result=%{reply:Packet-Type} user=\"%{User-Name}\" cert_cn=\"%{%{TLS-Client-Cert-Common-Name}:-%{session-state:TLS-Client-Cert-Common-Name}}\" cert_serial=\"%{%{TLS-Client-Cert-Serial}:-%{session-state:TLS-Client-Cert-Serial}}\" mac=\"%{Calling-Station-Id}\" ap=\"%{Called-Station-Id}\" nas=\"%{NAS-Identifier}\" nas_ip=\"%{%{NAS-IP-Address}:-%{Packet-Src-IP-Address}}\" client=\"%{client:shortname}\" operator=\"%{Operator-Name}\" cui=\"%{reply:Chargeable-User-Identity}\""
+          	}
+          }{% endraw %}
+      notify: Check and restart FreeRADIUS
+
+    - name: Log module enabled
+      ansible.builtin.file:
+        src: ../mods-available/amproam_authlog
+        dest: "{{ fr }}/mods-enabled/amproam_authlog"
+        state: link
+      notify: Check and restart FreeRADIUS
+
+    # Two lines: first thing in post-auth (accepts) and in Post-Auth-Type REJECT (rejects).
+    # Count first: 2 = already done, 0 = insert both, anything else = stop (something unexpected).
+    - name: Log accepted and rejected logins (post-auth + Post-Auth-Type REJECT)
+      ansible.builtin.shell: |
+        set -e
+        f={{ fr }}/sites-available/default
+        n=$(grep -cE '^[[:space:]]*amproam_authlog[[:space:]]*$' "$f" || true)
+        if [ "$n" = 2 ]; then exit 0; fi
+        if [ "$n" != 0 ]; then echo "found $n amproam_authlog lines in $f, expected 0 or 2 - not touching it"; exit 1; fi
+        [ "$(grep -c '^post-auth {' "$f")" = 1 ] && [ "$(grep -cE '^[[:space:]]*Post-Auth-Type REJECT \{' "$f")" = 1 ] \
+          || { echo "unexpected layout of $f - not touching it"; exit 1; }
+        cp -a "$f" {{ d }}/sites-default.before-radius-yml
+        awk '{ print }
+             /^post-auth \{/                         { print "\t# amproam: log the login (radius.yml)\n\tamproam_authlog" }
+             /^[[:space:]]*Post-Auth-Type REJECT \{/ { print "\t\t# amproam: log the rejected login (radius.yml)\n\t\tamproam_authlog" }' \
+          {{ d }}/sites-default.before-radius-yml > "$f.new"
+        cat "$f.new" > "$f"; rm -f "$f.new"
+        [ "$(grep -cE '^[[:space:]]*amproam_authlog[[:space:]]*$' "$f")" = 2 ] || { cp -a {{ d }}/sites-default.before-radius-yml "$f"; echo "insert failed - restored"; exit 1; }
+        echo inserted
+      register: authlog_lines
+      changed_when: "'inserted' in authlog_lines.stdout"
+      notify: Check and restart FreeRADIUS
+
+    - name: Directory for the FreeRADIUS drop-in
+      ansible.builtin.file:
+        path: /etc/systemd/system/freeradius.service.d
+        state: directory
+        mode: "0755"
+
+    - name: FreeRADIUS timestamps in UTC
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/freeradius.service.d/amproam-utc.conf
+        mode: "0644"
+        content: |
+          # amproam: all FreeRADIUS timestamps (auth log) in UTC - written by radius.yml (amproam-ap)
+          [Service]
+          Environment=TZ=UTC
+      notify: Check and restart FreeRADIUS
+
+    - name: "Log rotation (eduroam recommendation: at least 6 months, at most 2 years)"
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/amproam
+        mode: "0644"
+        content: |
+          # amproam login log: Skolfederationen recommends at least 6 months, at most 2 years
+          /var/log/amproam/auth.log {
+          	monthly
+          	rotate 6
+          	compress
+          	delaycompress
+          	missingok
+          	notifempty
+          	copytruncate
+          	su freerad adm
+          }
+
+    - name: FreeRADIUS starts at boot
+      ansible.builtin.systemd_service:
+        name: freeradius
+        enabled: true
+
+    # ---------- Zabbix agent (official 7.0 repository) ----------
+    - name: Zabbix 7.0 repository
+      ansible.builtin.apt:
+        deb: "https://repo.zabbix.com/zabbix/7.0/{{ ansible_distribution | lower }}/pool/main/z/zabbix-release/zabbix-release_latest_7.0+{{ distro_tag }}_all.deb"
+      when: zabbix_server | length > 0
+      register: zbx_repo
+
+    - name: Install the Zabbix agent
+      ansible.builtin.apt:
+        name: zabbix-agent
+        state: present
+        update_cache: "{{ zbx_repo is changed }}"
+      when: zabbix_server | length > 0
+
+    - name: Zabbix agent answers only the Zabbix server, under the short host name
+      ansible.builtin.lineinfile:
+        path: /etc/zabbix/zabbix_agentd.conf
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: Server, value: "{{ zabbix_server }}" }
+        - { key: ServerActive, value: "{{ zabbix_server }}" }
+        - { key: Hostname, value: "{{ shortname }}" }
+      when: zabbix_server | length > 0
+      notify: Restart Zabbix agent
+
+    - name: Zabbix agent starts at boot
+      ansible.builtin.systemd_service:
+        name: zabbix-agent
+        enabled: true
+        state: started
+      when: zabbix_server | length > 0
+
+  handlers:
+    - name: Check and restart FreeRADIUS
+      ansible.builtin.shell: |
+        freeradius -XC > {{ d }}/freeradius-check.log 2>&1 || { echo "config check FAILED, see {{ d }}/freeradius-check.log"; exit 1; }
+        systemctl daemon-reload
+        systemctl restart freeradius
+
+    - name: Restart Zabbix agent
+      ansible.builtin.systemd_service:
+        name: zabbix-agent
+        state: restarted
+
+  post_tasks:
+    - name: Check - EAP-TLS with the test cert, without cert, and PEAP
+      ansible.builtin.shell: |
+        B={{ bundle }}
+        S=$(cat {{ d }}/radius-localhost.secret)
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="test@amproam.test"\n ca_cert="%s/ca.pem"\n client_cert="%s/client.pem"\n private_key="%s/client.key"\n}\n' $B $B $B > {{ d }}/check-tls.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="nocert@amproam.test"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-nocert.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=PEAP\n identity="nobody@amproam.test"\n password="dummy-not-a-real-password"\n phase2="auth=MSCHAPV2"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-peap.conf
+        for t in tls nocert peap; do eapol_test -c {{ d }}/check-$t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-$t.log 2>&1 || true; done
+        echo "with test cert: $(tail -n 1 {{ d }}/check-tls.log)"
+        echo "without cert: $(tail -n 1 {{ d }}/check-nocert.log)"
+        if grep -q "(PEAP) selected" {{ d }}/check-peap.log; then echo "PEAP: ACCEPTED"; else echo "PEAP: refused"; fi
+        echo "freeradius: $(systemctl is-active freeradius)"
+        {% if zabbix_server | length > 0 %}echo "zabbix-agent: $(systemctl is-active zabbix-agent) $(dpkg-query -W -f='${Version}' zabbix-agent)"{% endif %}
+      register: check
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ check.stdout_lines }}"
+      when: not ansible_check_mode
+
+    - name: The checks passed
+      ansible.builtin.assert:
+        that:
+          - "'with test cert: SUCCESS' in check.stdout"
+          - "'without cert: FAILURE' in check.stdout"
+          - "'PEAP: refused' in check.stdout"
+          - "'freeradius: active' in check.stdout"
+        fail_msg: "A check failed - see the result above and {{ d }}/check-*.log"
+      when: not ansible_check_mode

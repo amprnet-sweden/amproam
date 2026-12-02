@@ -1,0 +1,78 @@
+# amproam access point (Ansible)
+
+Turns a Raspberry Pi into a WPA2-Enterprise access point (EAP-TLS, certificates only) that
+authenticates against FreeRADIUS servers, and tells those RADIUS servers about the access point.
+
+## What it does
+
+On each Pi in `[amproam_aps]`:
+
+- refuses to take a Wi-Fi interface that is in use, unless `ap_take_over=true` or `ap_wifi_cleanup=true`
+- optional cleanup of an existing Wi-Fi setup (AccessPopup, NetworkManager Wi-Fi profiles,
+  wpa_supplicant, dhcpcd), with a backup first
+- hostapd with the SSID, WPA2-EAP and all RADIUS servers (failover in inventory order);
+  clients cannot reach each other
+- dnsmasq: DHCP and DNS for the clients, only on the Wi-Fi interface
+- its own nftables tables (other firewall rules on the Pi are left alone): clients only reach
+  DHCP/DNS/ping on the Pi and the Internet through the uplink with NAT
+- starts at boot; checks at the end that the interface really is an access point
+
+On each server in `[radius_servers]`:
+
+- one FreeRADIUS client file per access point in `/etc/freeradius/3.0/clients.d/`
+- ufw: RADIUS (udp 1812) allowed from each access point
+
+The RADIUS secret per access point is generated once on the control machine in
+`credentials/<host>/radius` and never shown or committed.
+
+## RADIUS servers (`radius.yml`)
+
+Sets up a FreeRADIUS 3 server (Ubuntu 24.04 / Debian 12+) for the access points:
+
+- ufw: only SSH, RADIUS from the national eduroam servers (looked up at run time) and, optionally,
+  the Zabbix agent port from the Zabbix server
+- EAP-TLS only (PEAP, TTLS, MD5 ... refused); the default `testing123` secret is replaced
+- certificates in `/etc/freeradius/3.0/certs/amproam`, copied from a bundle that is moved from a
+  working server with `scp -3` (it never stays on the control machine)
+- one log line per accepted/rejected login in `/var/log/amproam/auth.log` (UTC, 6 months)
+- optional Zabbix agent 7.0 from the official Zabbix repository
+- ends with test logins (certificate accepted, no certificate rejected, PEAP refused)
+
+Run `radius.yml` first on a new server, then `ap.yml` for it so it learns the access points.
+
+## Requirements
+
+- Raspberry Pi OS / Debian 12 or newer on the Pi (Python 3.8+), NetworkManager or dhcpcd
+- a radio that supports AP mode (`iw phy` lists `* AP`); the Pi 3/4/5 built-in Wi-Fi does
+  (one SSID); many USB sticks support several SSIDs and dynamic VLANs
+- FreeRADIUS 3 with EAP-TLS and ufw on the RADIUS servers
+- Ansible with the `community.general` and `ansible.posix` collections
+
+## Use
+
+```
+cp inventory.example.ini inventory.ini      # then edit
+ansible-playbook -i inventory.ini radius.yml -K -l radius1.example.org
+ansible-playbook -i inventory.ini ap.yml -K -l radius1.example.org
+ansible-playbook -i inventory.ini ap.yml -K -l pi1.example.org
+```
+
+Per-Pi variables are described at the top of `ap.yml`. Do not use the SSID `eduroam` before the
+network is actually connected to eduroam.
+
+## Documentation (Swedish)
+
+- [`docs/testinstruktion.md`](docs/testinstruktion.md) - how a tester sets up a phone or laptop
+- [`docs/ap-modeller/`](docs/ap-modeller/) - how other access point models are configured
+  against the amproam RADIUS servers; contributions welcome
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE).
+
+## Known quirk
+
+The Raspberry Pi built-in Wi-Fi (brcmfmac) sets the pre-authentication flag in its beacons.
+hostapd must announce the same in the 4-way handshake, or clients disconnect right after a
+successful login ("IE in 3/4 msg does not match", reason 17). The playbook sets `rsn_preauth=1`
+automatically for that driver.
