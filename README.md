@@ -45,8 +45,33 @@ Run `radius.yml` first on a new server, then `ap.yml` for it so it learns the ac
 - Raspberry Pi OS / Debian 12 or newer on the Pi (Python 3.8+), NetworkManager or dhcpcd
 - a radio that supports AP mode (`iw phy` lists `* AP`); the Pi 3/4/5 built-in Wi-Fi does
   (one SSID); many USB sticks support several SSIDs and dynamic VLANs
-- FreeRADIUS 3 with EAP-TLS and ufw on the RADIUS servers
-- Ansible with the `community.general` and `ansible.posix` collections
+- **RADIUS servers:** Ubuntu 24.04 or Debian 12 or newer, reachable over SSH with a user that may use
+  sudo. Nothing else needs to be installed in advance: `radius.yml` installs FreeRADIUS 3,
+  `eapoltest`, ufw and (optionally) the Zabbix agent itself. What it does need is the
+  certificate bundle `amproam-radius-bundle.tar` in that user's home directory before the first
+  run: `ca.pem` (the CA that issued the users' certificates), `server.pem` + `server.key` (the
+  RADIUS server certificate, the name that devices check) and a test client `client.pem` +
+  `client.key` for the checks at the end. Copy it from a working server with
+  `scp -3 old-server:amproam-radius-bundle.tar new-server:` so it passes through, but is never
+  stored on, the control machine.
+- **Control machine** (the computer you run `ansible-playbook` on): Ansible (ansible-core 2.14
+  or newer; tested with 2.20) plus the collections `community.general` and `ansible.posix`
+  (tested with 12.1 and 2.1), and SSH keys to all hosts. On Ubuntu/Debian:
+
+  ```
+  sudo apt install ansible        # the distribution package already includes both collections
+  ```
+
+  or, for a newer Ansible than the distribution has:
+
+  ```
+  sudo apt install pipx
+  pipx install --include-deps ansible
+  ansible-galaxy collection install -r requirements.yml
+  ```
+
+  Check with `ansible --version` and
+  `ansible-galaxy collection list | grep -E 'community.general|ansible.posix'`.
 
 ## Use
 
