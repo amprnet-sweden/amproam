@@ -140,19 +140,23 @@
         that: uplink != iface
         fail_msg: "{{ iface }} is the default-route interface (uplink) - can't turn it into an access point"
 
+    # Read-only checks: check_mode false so they also run with --check (later tasks need their output)
     - name: Which radio is {{ iface }}
       ansible.builtin.command: iw dev {{ iface }} info
       register: iwdev
       changed_when: false
+      check_mode: false
 
     - name: Which driver does the radio use
       ansible.builtin.shell: basename "$(readlink -f /sys/class/net/{{ iface }}/device/driver)"
       register: wifi_driver
       changed_when: false
+      check_mode: false
 
     - name: Can the radio be an access point
       ansible.builtin.shell: iw phy phy{{ iwdev.stdout | regex_search('wiphy (\d+)', '\1') | first }} info | grep -qE '^\s+\* AP$'
       changed_when: false
+      check_mode: false
 
     # ---------- Optional: remove an existing Wi-Fi client setup (ap_wifi_cleanup) ----------
     - name: Back up the Wi-Fi setup before cleaning up (once, root only)
@@ -210,6 +214,7 @@
         nmcli -t -f DEVICE,STATE dev | awk -F: -v d="{{ iface }}" '$1==d {print $2}'
       register: nm_state
       changed_when: false
+      check_mode: false
 
     - name: Stop if the interface is in use
       ansible.builtin.assert:
@@ -233,6 +238,8 @@
         cat /etc/amproam/forward-before
       register: forward_before
       changed_when: false
+      # runs with --check too: it only records how the Pi was BEFORE ap.yml (needed by the firewall template)
+      check_mode: false
 
     # ---------- NetworkManager, rfkill ----------
     # NetworkManager does not drop an existing Wi-Fi connection when a device becomes unmanaged,
@@ -504,6 +511,11 @@
         state: restarted
 
   post_tasks:
+    - name: Note - the checks below only run without --check
+      ansible.builtin.debug:
+        msg: "--check: nothing was changed, so the access point checks are skipped"
+      when: ansible_check_mode
+
     - name: Check - access point is up
       ansible.builtin.shell: |
         sleep 3
@@ -514,10 +526,12 @@
         {% if zabbix_server | length > 0 %}echo "zabbix-agent: $(systemctl is-active zabbix-agent), $(grep -E '^(Server|Hostname)=' /etc/zabbix/zabbix_agentd.conf | tr '\n' ' ')"{% endif %}
       register: check
       changed_when: false
+      when: not ansible_check_mode
 
     - name: Result
       ansible.builtin.debug:
         msg: "{{ check.stdout_lines }}"
+      when: not ansible_check_mode
 
     - name: The interface really is an access point with the right SSID
       ansible.builtin.assert:
@@ -525,3 +539,4 @@
           - "'type AP' in check.stdout"
           - "('ssid ' ~ ssid) in check.stdout"
         fail_msg: "{{ iface }} is not an access point for {{ ssid }} - see the result above and: journalctl -u hostapd@{{ iface }}"
+      when: not ansible_check_mode
