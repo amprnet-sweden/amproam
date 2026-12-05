@@ -62,8 +62,8 @@ Menynamnen skiljer sig lite mellan märken.
 
 ## Ubuntu / Linux med NetworkManager (testat)
 
-**Enklast är terminalen.** Lägg filerna i en egen mapp, t.ex. `~/amproam/`, och kör (lösenordet
-skrivs dolt vid prompten och hamnar inte i historiken):
+**Enklast är terminalen.** Lägg filerna i en egen mapp, t.ex. `~/amproam-cert/` (inte i samma mapp
+som playbooken), och kör (lösenordet skrivs dolt vid prompten och hamnar inte i historiken):
 
 ```
 read -rsp 'Lösenord till .p12: ' P; echo
@@ -71,14 +71,15 @@ nmcli connection add type wifi con-name amproam ssid amproam \
   wifi-sec.key-mgmt wpa-eap 802-1x.eap tls \
   802-1x.identity <namn>@amproam.test \
   802-1x.domain-suffix-match amproam.amprnet.se \
-  802-1x.ca-cert $HOME/amproam/ca.pem \
-  802-1x.client-cert $HOME/amproam/<namn>.p12 \
-  802-1x.private-key $HOME/amproam/<namn>.p12 \
+  802-1x.ca-cert $HOME/amproam-cert/ca.pem \
+  802-1x.client-cert $HOME/amproam-cert/<namn>.p12 \
+  802-1x.private-key $HOME/amproam-cert/<namn>.p12 \
   802-1x.private-key-password "$P"; unset P
 nmcli connection up amproam
 ```
 
-Låt filerna ligga kvar i mappen, NetworkManager läser dem vid varje anslutning.
+Låt filerna ligga kvar i mappen, NetworkManager läser dem vid varje anslutning. Flyttas eller
+tas mappen bort frågar datorn efter lösenordet om och om igen utan att ansluta.
 
 **Med Inställningar (GNOME)** fungerar det också, med några fallgropar:
 
