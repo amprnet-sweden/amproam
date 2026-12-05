@@ -288,6 +288,13 @@
       changed_when: false
 
     # ---------- dnsmasq (config BEFORE install, so it never answers on other interfaces) ----------
+    # Debian 13 has no /etc/dnsmasq.d until dnsmasq is installed (Debian 12 had it already)
+    - name: Directory for the dnsmasq config
+      ansible.builtin.file:
+        path: /etc/dnsmasq.d
+        state: directory
+        mode: "0755"
+
     - name: dnsmasq config for the Wi-Fi clients
       ansible.builtin.copy:
         dest: "/etc/dnsmasq.d/amproam-{{ iface }}.conf"
