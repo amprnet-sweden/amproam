@@ -1,0 +1,160 @@
+#!/bin/bash
+# amproam-crl: certificate revocation list (CRL) for the amproam CA on a RADIUS server.
+# Installed by radius.yml as /usr/local/sbin/amproam-crl. Run as root:
+#   amproam-crl refresh                  new CRL only when needed (daily timer runs this)
+#   amproam-crl refresh --force          new CRL now
+#   amproam-crl revoke <name|serial> [reason]
+#                                        revoke users/<name>/<name>.pem, or a serial number (hex)
+#                                        reason: unspecified keyCompromise affiliationChanged
+#                                                superseded cessationOfOperation (default unspecified)
+#   amproam-crl status                   CRL dates and revoked serial numbers
+#
+# FreeRADIUS checks client certificates against ca-crl.pem (= CA certificate + CRL).
+# IF THE CRL EXPIRES, ALL LOGINS FAIL. So the CRL is valid 90 days and renewed when fewer than
+# 60 days are left (daily timer), and /var/lib/amproam/crl-next-update (Unix time) is for Zabbix.
+# Each RADIUS server has its own copy of the CA: revoke on EVERY server (same serial number).
+# Never prints a key.
+
+set -euo pipefail
+
+CA=${AMPROAM_CA:-/root/amproam-test-ca}
+FRCERTS=${AMPROAM_FRCERTS:-/etc/freeradius/3.0/certs/amproam}
+STATE=${AMPROAM_STATE:-/var/lib/amproam}
+RESTART=${AMPROAM_RESTART:-yes}          # restart FreeRADIUS when the CRL changed
+CRL_DAYS=${AMPROAM_CRL_DAYS:-90}
+RENEW_DAYS=60
+TEST=${AMPROAM_TEST:-}                   # set only for tests as a normal user (no chown/restart)
+
+die() { echo "FAILED: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || [ -n "$TEST" ] || die "run with sudo"
+[ -r "$CA/ca.pem" ] && [ -r "$CA/ca.key" ] || die "no CA in $CA"
+umask 077
+
+init_db() {
+  [ -e "$CA/index.txt" ] || : > "$CA/index.txt"
+  [ -e "$CA/index.txt.attr" ] || echo "unique_subject = no" > "$CA/index.txt.attr"
+  [ -e "$CA/crlnumber" ] || echo 1000 > "$CA/crlnumber"
+  cat > "$CA/crl.cnf" <<CNF
+[ ca ]
+default_ca = amproam
+[ amproam ]
+dir = $CA
+database = \$dir/index.txt
+crlnumber = \$dir/crlnumber
+certificate = \$dir/ca.pem
+private_key = \$dir/ca.key
+default_md = sha256
+default_crl_days = $CRL_DAYS
+unique_subject = no
+crl_extensions = crl_ext
+[ crl_ext ]
+authorityKeyIdentifier = keyid:always
+CNF
+}
+
+epoch_of() { date -u -d "$1" +%s; }
+next_update() { epoch_of "$(openssl crl -in "$1" -noout -nextupdate | cut -d= -f2)"; }
+revoked_count() { grep -c '^R' "$CA/index.txt" || true; }
+
+refresh() {
+  local why=""
+  init_db
+  if [ "${1:-}" = --force ]; then why="forced"
+  elif [ ! -s "$CA/crl.pem" ]; then why="no CRL yet"
+  elif [ "$CA/index.txt" -nt "$CA/crl.pem" ]; then why="revocation added"
+  elif [ $(( $(next_update "$CA/crl.pem") - $(date +%s) )) -lt $(( RENEW_DAYS * 86400 )) ]; then
+    why="fewer than $RENEW_DAYS days left"
+  fi
+  if [ -n "$why" ]; then
+    openssl ca -batch -config "$CA/crl.cnf" -gencrl -out "$CA/crl.pem.new" 2> "$CA/crl-gen.log" \
+      || die "could not make the CRL (see $CA/crl-gen.log)"
+    openssl crl -in "$CA/crl.pem.new" -CAfile "$CA/ca.pem" -noout 2>&1 | grep -q 'verify OK' \
+      || die "new CRL is not signed by the CA"
+    mv "$CA/crl.pem.new" "$CA/crl.pem"
+    echo "CRL renewed ($why)"
+  fi
+  cat "$CA/ca.pem" "$CA/crl.pem" > "$CA/ca-crl.pem"
+
+  mkdir -p "$STATE"; chmod 755 "$STATE"
+  next_update "$CA/crl.pem" > "$STATE/crl-next-update"; chmod 644 "$STATE/crl-next-update"
+
+  if ! cmp -s "$CA/ca-crl.pem" "$FRCERTS/ca-crl.pem"; then
+    [ -e "$FRCERTS/ca-crl.pem" ] && cp -p "$FRCERTS/ca-crl.pem" "$CA/ca-crl.pem.previous"
+    if [ -n "$TEST" ]; then install -m 640 "$CA/ca-crl.pem" "$FRCERTS/ca-crl.pem"
+    else install -o root -g freerad -m 640 "$CA/ca-crl.pem" "$FRCERTS/ca-crl.pem"; fi
+    if [ "$RESTART" = yes ] && [ -z "$TEST" ] && systemctl is-active -q freeradius; then
+      if freeradius -XC > "$CA/freeradius-check.log" 2>&1; then
+        systemctl restart freeradius; sleep 2
+        systemctl is-active -q freeradius || die "FreeRADIUS did not start after the CRL change"
+        echo "FreeRADIUS restarted with the new CRL"
+      else
+        [ -e "$CA/ca-crl.pem.previous" ] && install -o root -g freerad -m 640 "$CA/ca-crl.pem.previous" "$FRCERTS/ca-crl.pem"
+        die "FreeRADIUS config check failed with the new CRL - old file put back (see $CA/freeradius-check.log)"
+      fi
+    else
+      echo "ca-crl.pem updated for FreeRADIUS"
+    fi
+  fi
+  echo "CRL valid until $(date -u -d "@$(cat "$STATE/crl-next-update")" '+%F %H:%M UTC'), revoked: $(revoked_count)"
+}
+
+revoke() {
+  local arg=${1:?usage: amproam-crl revoke <name|serial> [reason]} reason=${2:-unspecified} pem="" serial subject expiry
+  case "$reason" in unspecified|keyCompromise|affiliationChanged|superseded|cessationOfOperation) ;;
+    *) die "unknown reason '$reason'";; esac
+  init_db
+  if [ -r "$CA/users/$arg/$arg.pem" ]; then
+    pem="$CA/users/$arg/$arg.pem"
+  elif [[ "$arg" =~ ^[0-9A-Fa-f]+$ ]]; then
+    serial=$(echo "$arg" | tr a-f A-F)
+    [ $(( ${#serial} % 2 )) -eq 0 ] || serial="0$serial"
+    for f in "$CA"/*.pem "$CA"/users/*/*.pem; do
+      [ -r "$f" ] || continue
+      openssl x509 -in "$f" -noout 2>/dev/null || continue
+      [ "$(openssl x509 -in "$f" -noout -serial | cut -d= -f2)" = "$serial" ] && { pem=$f; break; }
+    done
+  else
+    die "no certificate users/$arg/$arg.pem and '$arg' is not a serial number"
+  fi
+  if [ -n "$pem" ]; then
+    serial=$(openssl x509 -in "$pem" -noout -serial | cut -d= -f2)
+    subject=$(openssl x509 -in "$pem" -noout -subject -nameopt compat | sed 's/^subject=//')
+    expiry=$(openssl x509 -in "$pem" -noout -enddate | cut -d= -f2)
+  else
+    subject="/CN=unknown (revoked by serial number)"
+    expiry=$(openssl x509 -in "$CA/ca.pem" -noout -enddate | cut -d= -f2)
+  fi
+  [ "$serial" = "$(openssl x509 -in "$CA/ca.pem" -noout -serial | cut -d= -f2)" ] && die "that is the CA itself"
+  if awk -F'\t' -v s="$serial" '$1=="R" && $4==s {f=1} END {exit !f}' "$CA/index.txt"; then
+    echo "Serial $serial was already revoked"
+  else
+    awk -F'\t' -v s="$serial" '$4!=s' "$CA/index.txt" > "$CA/index.txt.new"
+    printf 'R\t%s\t%s,%s\t%s\tunknown\t%s\n' "$(date -u -d "$expiry" +%y%m%d%H%M%SZ)" \
+      "$(date -u +%y%m%d%H%M%SZ)" "$reason" "$serial" "$subject" >> "$CA/index.txt.new"
+    mv "$CA/index.txt.new" "$CA/index.txt"
+    echo "Revoked serial $serial ($subject, reason $reason)"
+  fi
+  refresh --force
+  openssl crl -in "$CA/crl.pem" -noout -text | grep -q "Serial Number: $serial" \
+    || die "serial $serial is NOT in the new CRL"
+  echo "Serial $serial is in the CRL. Do the same on the other RADIUS server: sudo amproam-crl revoke $serial $reason"
+}
+
+status() {
+  [ -s "$CA/crl.pem" ] || die "no CRL yet - run: amproam-crl refresh"
+  openssl crl -in "$CA/crl.pem" -noout -lastupdate -nextupdate
+  echo "Revoked ($(revoked_count)):"
+  awk -F'\t' '$1=="R" {print "  " $4 "  " $3 "  " $6}' "$CA/index.txt"
+  if [ -e "$FRCERTS/ca-crl.pem" ] && cmp -s "$CA/ca-crl.pem" "$FRCERTS/ca-crl.pem"; then
+    echo "FreeRADIUS has the current CRL"
+  else
+    echo "FreeRADIUS does NOT have the current CRL - run: amproam-crl refresh"
+  fi
+}
+
+case "${1:-}" in
+  refresh) refresh "${2:-}";;
+  revoke)  shift; revoke "$@";;
+  status)  status;;
+  *) echo "usage: amproam-crl refresh [--force] | revoke <name|serial> [reason] | status"; exit 1;;
+esac

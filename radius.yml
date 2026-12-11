@@ -18,12 +18,19 @@
 #     (stays on the server: /root/amproam/radius-localhost.secret)
 #   - certificates in /etc/freeradius/3.0/certs/amproam (root:freerad 640)
 #   - EAP: only EAP-TLS (PEAP, TTLS, MD5 ... are refused)
+#   - revocation list (CRL): client certificates are checked against ca-crl.pem (CA + CRL).
+#     The CRL is made on the server from its copy of the CA (radius_ca_dir) by
+#     /usr/local/sbin/amproam-crl (files/amproam-crl); a daily timer renews it (valid 90 days,
+#     renewed when fewer than 60 left). IF THE CRL EXPIRES, ALL LOGINS FAIL - Zabbix watches
+#     /var/lib/amproam/crl-next-update. Revoke on EVERY server: sudo amproam-crl revoke <name|serial>
 #   - clients.d/ included (ap.yml writes one file per access point there)
 #   - login log /var/log/amproam/auth.log: one line per accept/reject, UTC, monthly, 6 kept
 #   - Zabbix agent 7.0 from the official Zabbix repository, answering only the Zabbix server
-#   - checks at the end with eapol_test: test cert ACCEPTED, no cert REJECTED, PEAP refused
+#   - checks at the end with eapol_test: test cert ACCEPTED, no cert REJECTED, PEAP refused,
+#     and a throw-away cert (random serial, valid 1 day) ACCEPTED, then revoked, then REJECTED
 #
 # Variables (inventory, [radius_servers:vars] or per host):
+#   radius_ca_dir            the server's copy of the amproam CA (default: /root/amproam-test-ca)
 #   radius_eduroam_servers   national eduroam RADIUS servers (default: r1.eduroam.se r2.eduroam.se)
 #   radius_zabbix_server     Zabbix server address (default: none = no agent)
 
@@ -34,6 +41,7 @@
     fr: /etc/freeradius/3.0
     d: /root/amproam
     bundle: /root/amproam/amproam-radius-bundle
+    ca_dir: "{{ radius_ca_dir | default('/root/amproam-test-ca') }}"
     shortname: "{{ inventory_hostname.split('.')[0] }}"
     eduroam_servers: "{{ radius_eduroam_servers | default('r1.eduroam.se r2.eduroam.se') }}"
     zabbix_server: "{{ radius_zabbix_server | default('') }}"
@@ -182,6 +190,81 @@
       loop: [ca.pem, server.pem, server.key]
       notify: Check and restart FreeRADIUS
 
+    # ---------- Revocation list (CRL) ----------
+    - name: The server has a copy of the CA
+      ansible.builtin.stat:
+        path: "{{ ca_dir }}/{{ item }}"
+      loop: [ca.pem, ca.key]
+      register: ca_files
+
+    - name: Stop if the CA copy is missing
+      ansible.builtin.assert:
+        that: ca_files.results | map(attribute='stat.exists') | min
+        fail_msg: >-
+          No CA in {{ ca_dir }} (ca.pem + ca.key). The CRL is made from it. Copy the CA from
+          a working RADIUS server (scp -3 through the PC, never stored on the PC) and run again.
+
+    - name: The CA copy is the CA that FreeRADIUS trusts
+      ansible.builtin.command: cmp {{ ca_dir }}/ca.pem {{ bundle }}/ca.pem
+      changed_when: false
+      check_mode: false
+
+    - name: CRL tool
+      ansible.builtin.copy:
+        src: files/amproam-crl
+        dest: /usr/local/sbin/amproam-crl
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: CRL service and daily timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: amproam-crl.service
+          content: |
+            # written by radius.yml (amproam-ap)
+            [Unit]
+            Description=amproam: renew the certificate revocation list when needed
+            [Service]
+            Type=oneshot
+            Environment=AMPROAM_CA={{ ca_dir }}
+            ExecStart=/usr/local/sbin/amproam-crl refresh
+        - name: amproam-crl.timer
+          content: |
+            # written by radius.yml (amproam-ap)
+            [Unit]
+            Description=amproam: daily check of the certificate revocation list
+            [Timer]
+            OnCalendar=daily
+            RandomizedDelaySec=1h
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+      register: crl_units
+
+    - name: Daily CRL timer on
+      ansible.builtin.systemd_service:
+        name: amproam-crl.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ crl_units.changed }}"
+      # in a dry run (--check) the unit files are not written yet, so there is nothing to start
+      when: not (ansible_check_mode and crl_units.changed)
+
+    - name: CRL made and handed to FreeRADIUS (ca-crl.pem)
+      ansible.builtin.command: /usr/local/sbin/amproam-crl refresh
+      environment:
+        AMPROAM_CA: "{{ ca_dir }}"
+        AMPROAM_RESTART: "no"
+      register: crl_refresh
+      changed_when: "'renewed' in crl_refresh.stdout or 'updated' in crl_refresh.stdout"
+      notify: Check and restart FreeRADIUS
+
     # ---------- EAP-TLS only ----------
     - name: EAP module with ONLY EAP-TLS
       ansible.builtin.copy:
@@ -202,8 +285,11 @@
           	tls-config tls-common {
           		private_key_file = ${certdir}/amproam/server.key
           		certificate_file = ${certdir}/amproam/server.pem
-          		# Only client certificates issued by this CA are accepted
-          		ca_file = ${certdir}/amproam/ca.pem
+          		# Only client certificates issued by this CA are accepted,
+          		# and only if they are not on its revocation list (ca-crl.pem = CA + CRL,
+          		# made by amproam-crl). If the CRL expires, ALL logins fail.
+          		ca_file = ${certdir}/amproam/ca-crl.pem
+          		check_crl = yes
           		cipher_list = "DEFAULT"
           		cipher_server_preference = no
           		tls_min_version = "1.2"
@@ -379,6 +465,25 @@
         echo "with test cert: $(tail -n 1 {{ d }}/check-tls.log)"
         echo "without cert: $(tail -n 1 {{ d }}/check-nocert.log)"
         if grep -q "(PEAP) selected" {{ d }}/check-peap.log; then echo "PEAP: ACCEPTED"; else echo "PEAP: refused"; fi
+        # Revocation: throw-away cert (random serial, does not touch the CA serial file, valid 1 day)
+        R=$(mktemp -d {{ d }}/crlcheck.XXXXXX)
+        SER="1$(openssl rand -hex 15)"
+        printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' > $R/ext.cnf
+        openssl req -new -newkey rsa:2048 -nodes -keyout $R/t.key -out $R/t.csr -subj "/C=SE/O=AMPRNet Sweden/CN=crl-selftest@amproam.test" 2>/dev/null
+        openssl x509 -req -in $R/t.csr -CA {{ ca_dir }}/ca.pem -CAkey {{ ca_dir }}/ca.key -set_serial 0x$SER -days 1 -sha256 -extfile $R/ext.cnf -out $R/t.pem 2>/dev/null
+        SER=$(openssl x509 -in $R/t.pem -noout -serial | cut -d= -f2)
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="crl-selftest@amproam.test"\n ca_cert="%s/ca.pem"\n client_cert="%s/t.pem"\n private_key="%s/t.key"\n}\n' $B $R $R > $R/t.conf
+        eapol_test -c $R/t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-crl-before.log 2>&1 || true
+        AMPROAM_CA={{ ca_dir }} /usr/local/sbin/amproam-crl revoke $SER cessationOfOperation > {{ d }}/check-crl-revoke.log 2>&1 || true
+        eapol_test -c $R/t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-crl-after.log 2>&1 || true
+        eapol_test -c {{ d }}/check-tls.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-tls-after.log 2>&1 || true
+        rm -rf $R
+        echo "throw-away cert $SER before revoke: $(tail -n 1 {{ d }}/check-crl-before.log)"
+        if grep -q "is in the CRL" {{ d }}/check-crl-revoke.log; then echo "revoke: in CRL"; else echo "revoke: FAILED"; fi
+        echo "throw-away cert after revoke: $(tail -n 1 {{ d }}/check-crl-after.log)"
+        echo "test cert after revoke: $(tail -n 1 {{ d }}/check-tls-after.log)"
+        DAYS=$(( ($(cat /var/lib/amproam/crl-next-update) - $(date +%s)) / 86400 ))
+        if [ "$DAYS" -ge 30 ]; then echo "CRL days left: $DAYS (enough)"; else echo "CRL days left: $DAYS (TOO FEW)"; fi
         echo "freeradius: $(systemctl is-active freeradius)"
         {% if zabbix_server | length > 0 %}echo "zabbix-agent: $(systemctl is-active zabbix-agent) $(dpkg-query -W -f='${Version}' zabbix-agent)"{% endif %}
       register: check
@@ -397,6 +502,11 @@
           - "'with test cert: SUCCESS' in check.stdout"
           - "'without cert: FAILURE' in check.stdout"
           - "'PEAP: refused' in check.stdout"
+          - "'before revoke: SUCCESS' in check.stdout"
+          - "'revoke: in CRL' in check.stdout"
+          - "'throw-away cert after revoke: FAILURE' in check.stdout"
+          - "'test cert after revoke: SUCCESS' in check.stdout"
+          - "'(enough)' in check.stdout"
           - "'freeradius: active' in check.stdout"
         fail_msg: "A check failed - see the result above and {{ d }}/check-*.log"
       when: not ansible_check_mode
