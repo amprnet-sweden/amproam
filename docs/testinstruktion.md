@@ -28,6 +28,10 @@ med ganska låg effekt, så var i samma rum eller nära.
 2. **Lösenordet** till `.p12`-filen. Det skickas separat från filen, aldrig i samma meddelande.
 3. **CA-certifikatet** som bevisar att det är vår server du pratar med:
    `ca.crt` (för Android och Windows) och `ca.pem` (för Linux).
+4. För **iPhone, iPad och Mac**: en färdig profil `amproam-<namn>.mobileconfig` i stället för
+   filerna ovan. Den innehåller ditt certifikat, CA-certifikatet och inställningarna för nätet.
+5. För **Windows** dessutom `amproam.xml` med inställningarna för nätet, och CA-certifikatets
+   fingeravtryck så att du kan kontrollera det när du installerar det.
 
 Uppgifter du behöver när du ställer in nätet:
 
@@ -92,16 +96,41 @@ tas mappen bort frågar datorn efter lösenordet om och om igen utan att ansluta
 
 ## iPhone, iPad och Mac [ej testat]
 
-Apple-enheter behöver en färdig **konfigurationsprofil** (`.mobileconfig`) för att ansluta med
-certifikat. Vi tar fram en sådan. Installera inte CA-certifikatet för hand som "betrott rotcertifikat":
-då litar enheten på det för alla webbplatser, inte bara för amproam.
+Du använder profilen `amproam-<namn>.mobileconfig`. Lösenordet till certifikatet finns inte i
+profilen, enheten frågar efter det under installationen.
+
+**iPhone och iPad**
+
+1. Öppna profilen på enheten (t.ex. från Filer eller ett mejl). Den måste installeras inom
+   8 minuter, annars raderas den.
+2. Öppna **Inställningar** och tryck på raden om den hämtade profilen (*Profile Downloaded*) under
+   ditt namn högst upp.
+3. Tryck **Installera** (*Install*) uppe till höger, ange enhetens kod och sedan lösenordet till
+   certifikatet.
+
+**Mac**
+
+1. Dubbelklicka på profilen.
+2. **Systeminställningar → Allmänt → Enhetshantering** (*System Settings → General → Device
+   Management*). Dubbelklicka på profilen under *Hämtade* (*Downloaded*).
+3. Klicka **Installera** (*Install*), ange lösenordet till Macen och sedan lösenordet till
+   certifikatet.
+
+Slå **inte** på amproam-certifikatet under *Certifikatförtroende* (*Certificate Trust Settings*) på
+iPhone eller ändra dess förtroende i Nyckelhanterare på Mac. Det behövs inte för amproam, och då
+skulle enheten lita på det även för webbplatser.
 
 ## Windows [ej testat]
 
-*Att komplettera.* Ungefärlig väg: dubbelklicka på `<namn>.p12` och importera till *Aktuell användare*,
-lägg sedan till nätverket manuellt (WPA2-Enterprise, "Smartkort eller annat certifikat", verifiera
-servern `amproam.amprnet.se` med amproam TEST CA). Samma varning som ovan: CA-certifikatet ska bara
-användas för WiFi, inte läggas som allmänt betrott rotcertifikat.
+1. Dubbelklicka på `<namn>.p12`, välj **Current User**, skriv lösenordet och välj
+   **Automatically select the certificate store based on the type of certificate**.
+2. Dubbelklicka på `ca.crt` → **Install Certificate** → **Current User** → **Place all certificates
+   in the following store** → **Trusted Root Certification Authorities**. Kontrollera att
+   fingeravtrycket (*Thumbprint*) i Windows varning är det du fick av oss innan du klickar **Yes**.
+   Windows kräver att CA-certifikatet ligger där för att kunna kontrollera servern.
+3. Öppna en kommandoprompt i mappen med `amproam.xml` och kör
+   `netsh wlan add profile filename="amproam.xml" user=current`
+4. Välj **amproam** i WiFi-listan.
 
 ## Om något inte fungerar
 
@@ -123,11 +152,11 @@ Vi kan se i loggen om din inloggning nådde servern och varför den eventuellt n
 ## Integritet och säkerhet
 
 - Varje inloggning loggas: tid, certifikatets namn och serienummer, enhetens MAC-adress och vilken
-  accesspunkt som användes. Loggarna sparas i ungefär sex månader, enligt Skolfederationens
-  rekommendation för eduroam. Vi tittar inte på vad du gör på nätet.
+  accesspunkt som användes. Loggarna sparas i högst sju månader och raderas sedan
+  (Skolfederationen rekommenderar minst sex månader för eduroam). Vi tittar inte på vad du gör på nätet.
 - `.p12`-filen är din personliga inloggning. Dela den inte, och radera kopior du inte behöver.
-- Om en enhet med ditt certifikat kommer bort: meddela oss. *(Spärr av enskilda certifikat är inte
-  på plats i testet än.)*
+- Om en enhet med ditt certifikat kommer bort: meddela oss direkt. Då spärras certifikatet och
+  ingen annan kan använda det.
 - Enheterna på amproam kan inte nå varandra, bara internet.
 
 ---
@@ -136,11 +165,23 @@ Vi kan se i loggen om din inloggning nådde servern och varför den eventuellt n
 
 *Den här delen är för den som delar ut testcertifikat.*
 
-- Testcertifikaten utfärdas av en test-CA vars privata nyckel bara finns på en maskin, läsbar
-  för root. RADIUS-servrarna har bara CA-certifikatet och sitt servercertifikat (se `radius.yml`).
-- Per testare skapas en `.p12`-fil (certifikat + nyckel, skyddad med ett slumpat lösenord) och
-  CA-certifikatet som `ca.crt` och `ca.pem`. Certifikatet gäller ett år.
-- Lämna ut `.p12` och CA-filerna på ett säkert sätt, och lösenordet **separat**.
+- Test-CA:n finns på RADIUS-servrarna i `/root/amproam-test-ca` (bara root). Där behövs den för
+  spärrlistan (se `radius.yml`).
+- Nytt certifikat: `sudo bash amproam-user-cert.sh <namn>`, sedan
+  `sudo python3 amproam-profiles.py <namn>` (båda skripten finns i `files/` i repot). Filerna hamnar i `/root/amproam-test-ca/users/<namn>/`:
+  `<namn>.p12`, `p12-password`, `<namn>.pem`, `ca.crt`, `ca.pem`, `amproam-<namn>.mobileconfig`
+  och `amproam.xml`. Det andra skriptet skriver ut CA-certifikatets fingeravtryck för Windows.
+  Certifikatet gäller ett år.
+- Utfärda alltid på **samma** RADIUS-server: serienumret (`ca.srl`) delas inte mellan servrarna.
+- Lämna ut filerna på ett säkert sätt, och lösenordet (`p12-password`) **separat**.
+- Spärra ett certifikat på **båda** RADIUS-servrarna:
+  `sudo amproam-crl revoke <namn> keyCompromise` på servern där det utfärdades; skriptet skriver
+  då ut kommandot med serienumret för den andra servern. Orsaker: `unspecified`, `keyCompromise`,
+  `affiliationChanged`, `superseded`, `cessationOfOperation`. `sudo amproam-crl status` visar
+  spärrlistan.
+- Spärrlistan förnyas automatiskt varje dag (systemd-timern `amproam-crl.timer`). Om den skulle
+  gå ut fungerar **inga** inloggningar. Nästa förnyelsedatum (Unix-tid) står i
+  `/var/lib/amproam/crl-next-update` och kan övervakas.
 - Inloggningarna syns på RADIUS-servrarna i `/var/log/amproam/auth.log` (tider i UTC), t.ex.
   `sudo grep '<namn>@' /var/log/amproam/auth.log | tail`.
 - Identiteten `@amproam.test` byts mot den riktiga domänen när den riktiga CA:n och portalen kommer.
