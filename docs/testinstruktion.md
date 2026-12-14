@@ -23,12 +23,12 @@ med ganska låg effekt, så var i samma rum eller nära.
 
 ## Det här får du av oss
 
-1. **Ditt certifikat**: en fil `<namn>.p12`. Den innehåller din personliga nyckel och är skyddad
+1. **Ditt certifikat**: en fil `<användarnamn>.p12`, t.ex. `sa0bxi@ab.amprid.se.p12`. Den innehåller din personliga nyckel och är skyddad
    med ett lösenord.
 2. **Lösenordet** till `.p12`-filen. Det skickas separat från filen, aldrig i samma meddelande.
 3. **CA-certifikatet** som bevisar att det är vår server du pratar med:
    `ca.crt` (för Android och Windows) och `ca.pem` (för Linux).
-4. För **iPhone, iPad och Mac**: en färdig profil `amproam-<namn>.mobileconfig` i stället för
+4. För **iPhone, iPad och Mac**: en färdig profil `amproam-<användarnamn>.mobileconfig` i stället för
    filerna ovan. Den innehåller ditt certifikat, CA-certifikatet och inställningarna för nätet.
 5. För **Windows** dessutom `amproam.xml` med inställningarna för nätet, och CA-certifikatets
    fingeravtryck så att du kan kontrollera det när du installerar det.
@@ -40,27 +40,27 @@ Uppgifter du behöver när du ställer in nätet:
 | Nätverksnamn (SSID) | `amproam` |
 | Säkerhet | WPA2-Enterprise (WPA & WPA2 Enterprise) |
 | EAP-metod | **TLS** (inte PEAP, inte TTLS/"Tunneled TLS") |
-| Identitet | `<namn>@amproam.test` *(tillfälligt under testet)* |
+| Identitet | ditt amprid-användarnamn, t.ex. `sa0bxi@ab.amprid.se` |
 | Domän (servernamn) | `amproam.amprnet.se` |
-| CA-certifikat | amproam TEST CA (filen ovan) |
+| CA-certifikat | amproamCA (filen ovan) |
 | Användarcertifikat | din `.p12`-fil |
 
 ## Android (testat)
 
 Menynamnen skiljer sig lite mellan märken.
 
-1. Kopiera `ca.crt` och `<namn>.p12` till mobilen, enklast till mappen **Download**
+1. Kopiera `ca.crt` och `<användarnamn>.p12` till mobilen, enklast till mappen **Download**
    (USB-kabel, välj "Filöverföring" på mobilen).
 2. **Inställningar → Säkerhet → Fler säkerhetsinställningar → Kryptering och inloggningsuppgifter →
    Installera ett certifikat → Wi-Fi-certifikat**. Välj `ca.crt`, ge den namnet `amproam-ca`.
-3. Samma väg igen: välj `<namn>.p12`, skriv lösenordet, ge den namnet `amproam-<namn>`.
+3. Samma väg igen: välj `<användarnamn>.p12`, skriv lösenordet, ge den namnet `amproam-personligt`.
 4. **Inställningar → Wi-Fi → amproam**:
    - EAP-metod: **TLS**
    - CA-certifikat: **amproam-ca**
    - Onlinecertifikatstatus: **Verifiera inte**
    - Domän: `amproam.amprnet.se`
-   - Användarcertifikat: **amproam-<namn>**
-   - Identitet: `<namn>@amproam.test`
+   - Användarcertifikat: **amproam-personligt**
+   - Identitet: ditt amprid-användarnamn, t.ex. `sa0bxi@ab.amprid.se`
 5. Anslut. Du ska få en adress som börjar på `192.168.77.` och kunna surfa.
 6. Ta bort filerna från Download. Certifikaten ligger kvar i mobilens certifikatlager.
 
@@ -73,11 +73,11 @@ som playbooken), och kör (lösenordet skrivs dolt vid prompten och hamnar inte 
 read -rsp 'Lösenord till .p12: ' P; echo
 nmcli connection add type wifi con-name amproam ssid amproam \
   wifi-sec.key-mgmt wpa-eap 802-1x.eap tls \
-  802-1x.identity <namn>@amproam.test \
+  802-1x.identity <användarnamn> \
   802-1x.domain-suffix-match amproam.amprnet.se \
   802-1x.ca-cert $HOME/amproam-cert/ca.pem \
-  802-1x.client-cert $HOME/amproam-cert/<namn>.p12 \
-  802-1x.private-key $HOME/amproam-cert/<namn>.p12 \
+  802-1x.client-cert $HOME/amproam-cert/<användarnamn>.p12 \
+  802-1x.private-key $HOME/amproam-cert/<användarnamn>.p12 \
   802-1x.private-key-password "$P"; unset P
 nmcli connection up amproam
 ```
@@ -96,7 +96,7 @@ tas mappen bort frågar datorn efter lösenordet om och om igen utan att ansluta
 
 ## iPhone, iPad och Mac [ej testat]
 
-Du använder profilen `amproam-<namn>.mobileconfig`. Lösenordet till certifikatet finns inte i
+Du använder profilen `amproam-<användarnamn>.mobileconfig`. Lösenordet till certifikatet finns inte i
 profilen, enheten frågar efter det under installationen.
 
 **iPhone och iPad**
@@ -122,7 +122,7 @@ skulle enheten lita på det även för webbplatser.
 
 ## Windows [ej testat]
 
-1. Dubbelklicka på `<namn>.p12`, välj **Current User**, skriv lösenordet och välj
+1. Dubbelklicka på `<användarnamn>.p12`, välj **Current User**, skriv lösenordet och välj
    **Automatically select the certificate store based on the type of certificate**.
 2. Dubbelklicka på `ca.crt` → **Install Certificate** → **Current User** → **Place all certificates
    in the following store** → **Trusted Root Certification Authorities**. Kontrollera att
@@ -163,25 +163,27 @@ Vi kan se i loggen om din inloggning nådde servern och varför den eventuellt n
 
 ## För administratörer
 
-*Den här delen är för den som delar ut testcertifikat.*
+*Den här delen är för den som delar ut certifikat.*
 
-- Test-CA:n finns på RADIUS-servrarna i `/root/amproam-test-ca` (bara root). Där behövs den för
-  spärrlistan (se `radius.yml`).
-- Nytt certifikat: `sudo bash amproam-user-cert.sh <namn>`, sedan
-  `sudo python3 amproam-profiles.py <namn>` (båda skripten finns i `files/` i repot). Filerna hamnar i `/root/amproam-test-ca/users/<namn>/`:
-  `<namn>.p12`, `p12-password`, `<namn>.pem`, `ca.crt`, `ca.pem`, `amproam-<namn>.mobileconfig`
+- CA:n (amproamCA) finns på båda RADIUS-servrarna i `/root/amproam-ca` (bara root). Den skapades
+  en gång med `files/amproam-ca.sh` och behövs där för spärrlistan (se `radius.yml`). Den gamla
+  test-CA:n ligger kvar i `/root/amproam-test-ca` tills den tas bort.
+- Nytt certifikat: `sudo bash amproam-user-cert.sh <användarnamn>`, sedan
+  `sudo python3 amproam-profiles.py <användarnamn>` (båda skripten finns i `files/` i repot). Filerna hamnar i `/root/amproam-ca/users/<användarnamn>/`:
+  `<användarnamn>.p12`, `p12-password`, `<användarnamn>.pem`, `ca.crt`, `ca.pem`, `amproam-<användarnamn>.mobileconfig`
   och `amproam.xml`. Det andra skriptet skriver ut CA-certifikatets fingeravtryck för Windows.
   Certifikatet gäller ett år.
 - Utfärda alltid på **samma** RADIUS-server: serienumret (`ca.srl`) delas inte mellan servrarna.
 - Lämna ut filerna på ett säkert sätt, och lösenordet (`p12-password`) **separat**.
 - Spärra ett certifikat på **båda** RADIUS-servrarna:
-  `sudo amproam-crl revoke <namn> keyCompromise` på servern där det utfärdades; skriptet skriver
+  `sudo amproam-crl revoke <användarnamn> keyCompromise` på servern där det utfärdades; skriptet skriver
   då ut kommandot med serienumret för den andra servern. Orsaker: `unspecified`, `keyCompromise`,
   `affiliationChanged`, `superseded`, `cessationOfOperation`. `sudo amproam-crl status` visar
   spärrlistan.
 - Spärrlistan förnyas automatiskt varje dag (systemd-timern `amproam-crl.timer`). Om den skulle
   gå ut fungerar **inga** inloggningar. Nästa förnyelsedatum (Unix-tid) står i
-  `/var/lib/amproam/crl-next-update` och kan övervakas.
+  `/var/lib/amproam/crl-next-update`. Serverns certifikat gäller två år; dess slutdatum står i
+  `/var/lib/amproam/server-cert-not-after`. Båda övervakas av Zabbix (mallen amproam RADIUS CRL).
 - Inloggningarna syns på RADIUS-servrarna i `/var/log/amproam/auth.log` (tider i UTC), t.ex.
-  `sudo grep '<namn>@' /var/log/amproam/auth.log | tail`.
-- Identiteten `@amproam.test` byts mot den riktiga domänen när den riktiga CA:n och portalen kommer.
+  `sudo grep '<användarnamn>' /var/log/amproam/auth.log | tail`.
+- Identiteten är användarens fullständiga amprid-användarnamn, t.ex. `sa0bxi@ab.amprid.se`.

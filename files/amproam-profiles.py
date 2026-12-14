@@ -2,11 +2,15 @@
 """amproam: ready-made Wi-Fi profiles for Apple devices and Windows.
 
 Run as root on the server that holds the CA, AFTER amproam-user-cert.sh:
-    sudo python3 amproam-profiles.py <name>
+    sudo python3 amproam-profiles.py <amprid username>        e.g.  sa0bxi@ab.amprid.se
 
-Reads   <CA>/users/<name>/<name>.p12 and ca.pem   (CA = /root/amproam-test-ca, or $AMPROAM_CA)
+Reads   <CA>/users/<username>/: <username>.p12, <username>.pem, p12-password and ca.pem
+        (CA = /root/amproam-ca; another CA, e.g. the old test CA: sudo AMPROAM_CA=... python3 ...)
+        The identity in the profile is taken from the certificate (CN and e-mail field must both
+        be the username); the script also checks that the .p12 holds that same certificate and
+        that the certificate was issued by ca.pem.
 Writes  in the same folder:
-  amproam-<name>.mobileconfig  iPhone, iPad and Mac. Contains the CA, the user's .p12 and the
+  amproam-<username>.mobileconfig  iPhone, iPad and Mac. Contains the CA, the user's .p12 and the
                                Wi-Fi settings. The .p12 password is NOT in the file: the device asks
                                for it during installation.
   amproam.xml                  Windows WLAN profile (same for every user, no secrets):
@@ -25,13 +29,13 @@ import os
 import plistlib
 import re
 import ssl
+import subprocess
 import sys
 import uuid
 
 SSID = "amproam"
 SERVER_NAME = "amproam.amprnet.se"   # CN and SAN of the RADIUS server certificate
-REALM = "amproam.test"               # placeholder until the realm is decided (same as amproam-user-cert.sh)
-ORG = "AMPRNet Sweden"
+ORG = "AMPRNet Sverige"
 ID_PREFIX = "se.amprnet.amproam"
 
 
@@ -41,9 +45,8 @@ def fail(msg):
     sys.exit(1)
 
 
-def apple_profile(name, ca_der, p12):
-    ident = f"{name}@{REALM}"
-    base = f"{ID_PREFIX}.{name}"
+def apple_profile(ident, ca_der, p12):
+    base = f"{ID_PREFIX}." + re.sub(r"[^a-z0-9.-]", "-", ident)   # reverse-DNS style, no @
     ca_uuid, cert_uuid, wifi_uuid = (str(uuid.uuid4()).upper() for _ in range(3))
     ca_payload = {
         "PayloadType": "com.apple.security.root",
@@ -59,8 +62,8 @@ def apple_profile(name, ca_der, p12):
         "PayloadVersion": 1,
         "PayloadIdentifier": f"{base}.cert",
         "PayloadUUID": cert_uuid,
-        "PayloadDisplayName": f"amproam {name}",
-        "PayloadCertificateFileName": f"{name}.p12",
+        "PayloadDisplayName": f"amproam {ident}",
+        "PayloadCertificateFileName": f"{ident}.p12",
         "PayloadContent": p12,
         # No "Password" key: the device asks for it during installation (Apple's recommendation).
     }
@@ -150,19 +153,54 @@ def windows_profile(ca_sha1):
 """
 
 
+def openssl(*args):
+    r = subprocess.run(["openssl", *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def cert_identity(pem_path):
+    """CN and e-mail addresses (SAN) of the certificate."""
+    rc, subj = openssl("x509", "-in", pem_path, "-noout", "-subject", "-nameopt", "multiline")
+    if rc != 0:
+        fail(f"Cannot read {pem_path}")
+    cns = [l.split("=", 1)[1].strip() for l in subj.splitlines() if l.strip().startswith("commonName")]
+    rc, emails = openssl("x509", "-in", pem_path, "-noout", "-email")
+    return cns, emails.split()
+
+
 def main():
     if len(sys.argv) != 2:
-        fail("usage: amproam-profiles.py <name>")
-    name = sys.argv[1]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
-        fail("Name: lowercase letters, digits and - only")
-    ca_dir = os.environ.get("AMPROAM_CA", "/root/amproam-test-ca")
-    udir = os.path.join(ca_dir, "users", name)
-    p12_path = os.path.join(udir, f"{name}.p12")
+        fail("usage: amproam-profiles.py <amprid username, e.g. sa0bxi@ab.amprid.se>")
+    ident = sys.argv[1]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}@([a-z0-9-]+\.)*amprid\.se", ident):
+        fail("Username must look like name@ab.amprid.se (same as amproam-user-cert.sh)")
+    ca_dir = os.environ.get("AMPROAM_CA", "/root/amproam-ca")
+    udir = os.path.join(ca_dir, "users", ident)
+    p12_path = os.path.join(udir, f"{ident}.p12")
+    pem_path = os.path.join(udir, f"{ident}.pem")
+    pw_path = os.path.join(udir, "p12-password")
     ca_path = os.path.join(udir, "ca.pem")
-    for p in (p12_path, ca_path):
+    for p in (p12_path, pem_path, pw_path, ca_path):
         if not os.path.isfile(p):
-            fail(f"Missing {p} - run amproam-user-cert.sh {name} first")
+            fail(f"Missing {p} - run amproam-user-cert.sh {ident} first")
+
+    # The identity comes from the certificate itself
+    cns, emails = cert_identity(pem_path)
+    if cns != [ident] or emails != [ident]:
+        fail(f"The certificate is not for {ident} (CN {cns}, e-mail {emails})")
+    rc, _ = openssl("verify", "-CAfile", ca_path, "-purpose", "sslclient", pem_path)
+    if rc != 0:
+        fail(f"{pem_path} was not issued by {ca_path} (or has expired)")
+    # The .p12 must hold the same certificate (password read from the file, never printed)
+    rc, p12_cert = openssl("pkcs12", "-in", p12_path, "-passin", f"file:{pw_path}",
+                           "-nokeys", "-clcerts")
+    rc2, pem_fp = openssl("x509", "-in", pem_path, "-noout", "-fingerprint", "-sha256")
+    if rc != 0 or rc2 != 0 or "BEGIN CERTIFICATE" not in p12_cert:
+        fail(f"Cannot open {p12_path} with its p12-password")
+    r = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+                       input=p12_cert, capture_output=True, text=True)
+    if r.returncode != 0 or r.stdout != pem_fp:
+        fail(f"{p12_path} does not hold the certificate {pem_path}")
 
     with open(ca_path) as f:
         ca_der = ssl.PEM_cert_to_DER_cert(f.read())
@@ -171,16 +209,16 @@ def main():
     ca_sha1 = hashlib.sha1(ca_der).hexdigest()
 
     os.umask(0o077)
-    mc = os.path.join(udir, f"amproam-{name}.mobileconfig")
-    with open(mc, "wb") as f:
-        plistlib.dump(apple_profile(name, ca_der, p12), f, fmt=plistlib.FMT_XML, sort_keys=False)
-    xml = os.path.join(udir, "amproam.xml")
-    with open(xml, "w") as f:
+    mc_name = f"amproam-{ident}.mobileconfig"
+    with open(os.path.join(udir, mc_name), "wb") as f:
+        plistlib.dump(apple_profile(ident, ca_der, p12), f, fmt=plistlib.FMT_XML, sort_keys=False)
+    with open(os.path.join(udir, "amproam.xml"), "w") as f:
         f.write(windows_profile(ca_sha1))
 
     print(f"Created in {udir}:")
-    print(f"  amproam-{name}.mobileconfig   (iPhone, iPad, Mac - asks for the .p12 password)")
-    print("  amproam.xml                    (Windows)")
+    print(f"  {mc_name}   (iPhone, iPad, Mac - asks for the .p12 password)")
+    print("  amproam.xml   (Windows)")
+    print(f"Identity in the profiles: {ident}")
     print("CA SHA-1 fingerprint (for the Windows guide): " + ca_sha1.upper())
     print("OK")
 

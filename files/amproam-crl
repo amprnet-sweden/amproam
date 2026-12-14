@@ -13,11 +13,12 @@
 # IF THE CRL EXPIRES, ALL LOGINS FAIL. So the CRL is valid 90 days and renewed when fewer than
 # 60 days are left (daily timer), and /var/lib/amproam/crl-next-update (Unix time) is for Zabbix.
 # Each RADIUS server has its own copy of the CA: revoke on EVERY server (same serial number).
-# Never prints a key.
+# Never prints a key. Last line: OK, or FAILED.
 
 set -euo pipefail
+trap 'rc=$?; [ $rc -eq 0 ] || echo FAILED' EXIT
 
-CA=${AMPROAM_CA:-/root/amproam-test-ca}
+CA=${AMPROAM_CA:-/root/amproam-ca}   # the old test CA: AMPROAM_CA=/root/amproam-test-ca amproam-crl ...
 FRCERTS=${AMPROAM_FRCERTS:-/etc/freeradius/3.0/certs/amproam}
 STATE=${AMPROAM_STATE:-/var/lib/amproam}
 RESTART=${AMPROAM_RESTART:-yes}          # restart FreeRADIUS when the CRL changed
@@ -25,7 +26,7 @@ CRL_DAYS=${AMPROAM_CRL_DAYS:-90}
 RENEW_DAYS=60
 TEST=${AMPROAM_TEST:-}                   # set only for tests as a normal user (no chown/restart)
 
-die() { echo "FAILED: $*" >&2; exit 1; }
+die() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || [ -n "$TEST" ] || die "run with sudo"
 [ -r "$CA/ca.pem" ] && [ -r "$CA/ca.key" ] || die "no CA in $CA"
 umask 077
@@ -153,8 +154,8 @@ status() {
 }
 
 case "${1:-}" in
-  refresh) refresh "${2:-}";;
-  revoke)  shift; revoke "$@";;
-  status)  status;;
+  refresh) refresh "${2:-}"; echo OK;;
+  revoke)  shift; revoke "$@"; echo OK;;
+  status)  status; echo OK;;
   *) echo "usage: amproam-crl refresh [--force] | revoke <name|serial> [reason] | status"; exit 1;;
 esac

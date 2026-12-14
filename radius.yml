@@ -23,6 +23,9 @@
 #     /usr/local/sbin/amproam-crl (files/amproam-crl); a daily timer renews it (valid 90 days,
 #     renewed when fewer than 60 left). IF THE CRL EXPIRES, ALL LOGINS FAIL - Zabbix watches
 #     /var/lib/amproam/crl-next-update. Revoke on EVERY server: sudo amproam-crl revoke <name|serial>
+#   - server certificate expiry: IF IT EXPIRES, ALL LOGINS FAIL TOO. Its end date (Unix time) is
+#     written to /var/lib/amproam/server-cert-not-after (644) for Zabbix; the certificate itself
+#     stays readable for root and FreeRADIUS only
 #   - clients.d/ included (ap.yml writes one file per access point there)
 #   - login log /var/log/amproam/auth.log: one line per accept/reject, UTC, monthly, 6 kept
 #   - Zabbix agent 7.0 from the official Zabbix repository, answering only the Zabbix server
@@ -30,7 +33,8 @@
 #     and a throw-away cert (random serial, valid 1 day) ACCEPTED, then revoked, then REJECTED
 #
 # Variables (inventory, [radius_servers:vars] or per host):
-#   radius_ca_dir            the server's copy of the amproam CA (default: /root/amproam-test-ca)
+#   radius_ca_dir            the server's copy of the amproam CA (default: /root/amproam-ca, made by
+#                            amproam-ca.sh; the old test CA: -e radius_ca_dir=/root/amproam-test-ca)
 #   radius_eduroam_servers   national eduroam RADIUS servers (default: r1.eduroam.se r2.eduroam.se)
 #   radius_zabbix_server     Zabbix server address (default: none = no agent)
 
@@ -41,7 +45,8 @@
     fr: /etc/freeradius/3.0
     d: /root/amproam
     bundle: /root/amproam/amproam-radius-bundle
-    ca_dir: "{{ radius_ca_dir | default('/root/amproam-test-ca') }}"
+    state_dir: /var/lib/amproam
+    ca_dir: "{{ radius_ca_dir | default('/root/amproam-ca') }}"
     shortname: "{{ inventory_hostname.split('.')[0] }}"
     eduroam_servers: "{{ radius_eduroam_servers | default('r1.eduroam.se r2.eduroam.se') }}"
     zabbix_server: "{{ radius_zabbix_server | default('') }}"
@@ -189,6 +194,19 @@
         mode: "0640"
       loop: [ca.pem, server.pem, server.key]
       notify: Check and restart FreeRADIUS
+
+    - name: Server certificate end date for Zabbix (/var/lib/amproam/server-cert-not-after)
+      ansible.builtin.shell: |
+        set -e
+        f={{ state_dir }}/server-cert-not-after
+        end=$(openssl x509 -in {{ fr }}/certs/amproam/server.pem -noout -enddate)
+        new=$(date -d "${end#notAfter=}" +%s)
+        mkdir -p {{ state_dir }}; chmod 755 {{ state_dir }}
+        [ "$(cat "$f" 2>/dev/null)" = "$new" ] && exit 0
+        echo "$new" > "$f"; chmod 644 "$f"
+        echo updated
+      register: srv_end
+      changed_when: "'updated' in srv_end.stdout"
 
     # ---------- Revocation list (CRL) ----------
     - name: The server has a copy of the CA
@@ -458,9 +476,9 @@
       ansible.builtin.shell: |
         B={{ bundle }}
         S=$(cat {{ d }}/radius-localhost.secret)
-        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="test@amproam.test"\n ca_cert="%s/ca.pem"\n client_cert="%s/client.pem"\n private_key="%s/client.key"\n}\n' $B $B $B > {{ d }}/check-tls.conf
-        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="nocert@amproam.test"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-nocert.conf
-        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=PEAP\n identity="nobody@amproam.test"\n password="dummy-not-a-real-password"\n phase2="auth=MSCHAPV2"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-peap.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="amproam-check@amprnet.se"\n ca_cert="%s/ca.pem"\n client_cert="%s/client.pem"\n private_key="%s/client.key"\n}\n' $B $B $B > {{ d }}/check-tls.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="amproam-nocert@amprnet.se"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-nocert.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=PEAP\n identity="amproam-peap@amprnet.se"\n password="dummy-not-a-real-password"\n phase2="auth=MSCHAPV2"\n ca_cert="%s/ca.pem"\n}\n' $B > {{ d }}/check-peap.conf
         for t in tls nocert peap; do eapol_test -c {{ d }}/check-$t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-$t.log 2>&1 || true; done
         echo "with test cert: $(tail -n 1 {{ d }}/check-tls.log)"
         echo "without cert: $(tail -n 1 {{ d }}/check-nocert.log)"
@@ -469,10 +487,10 @@
         R=$(mktemp -d {{ d }}/crlcheck.XXXXXX)
         SER="1$(openssl rand -hex 15)"
         printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' > $R/ext.cnf
-        openssl req -new -newkey rsa:2048 -nodes -keyout $R/t.key -out $R/t.csr -subj "/C=SE/O=AMPRNet Sweden/CN=crl-selftest@amproam.test" 2>/dev/null
+        openssl req -new -newkey rsa:2048 -nodes -keyout $R/t.key -out $R/t.csr -subj "/C=SE/O=AMPRNet Sverige/CN=amproam-crl-selftest@amprnet.se" 2>/dev/null
         openssl x509 -req -in $R/t.csr -CA {{ ca_dir }}/ca.pem -CAkey {{ ca_dir }}/ca.key -set_serial 0x$SER -days 1 -sha256 -extfile $R/ext.cnf -out $R/t.pem 2>/dev/null
         SER=$(openssl x509 -in $R/t.pem -noout -serial | cut -d= -f2)
-        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="crl-selftest@amproam.test"\n ca_cert="%s/ca.pem"\n client_cert="%s/t.pem"\n private_key="%s/t.key"\n}\n' $B $R $R > $R/t.conf
+        printf 'network={\n ssid="amproam"\n key_mgmt=WPA-EAP\n eap=TLS\n identity="amproam-crl-selftest@amprnet.se"\n ca_cert="%s/ca.pem"\n client_cert="%s/t.pem"\n private_key="%s/t.key"\n}\n' $B $R $R > $R/t.conf
         eapol_test -c $R/t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-crl-before.log 2>&1 || true
         AMPROAM_CA={{ ca_dir }} /usr/local/sbin/amproam-crl revoke $SER cessationOfOperation > {{ d }}/check-crl-revoke.log 2>&1 || true
         eapol_test -c $R/t.conf -a 127.0.0.1 -p 1812 -s "$S" > {{ d }}/check-crl-after.log 2>&1 || true
@@ -484,6 +502,8 @@
         echo "test cert after revoke: $(tail -n 1 {{ d }}/check-tls-after.log)"
         DAYS=$(( ($(cat /var/lib/amproam/crl-next-update) - $(date +%s)) / 86400 ))
         if [ "$DAYS" -ge 30 ]; then echo "CRL days left: $DAYS (enough)"; else echo "CRL days left: $DAYS (TOO FEW)"; fi
+        SDAYS=$(( ($(cat {{ state_dir }}/server-cert-not-after) - $(date +%s)) / 86400 ))
+        if [ "$SDAYS" -ge 30 ]; then echo "server cert days left: $SDAYS (ok)"; else echo "server cert days left: $SDAYS (RENEW NOW)"; fi
         echo "freeradius: $(systemctl is-active freeradius)"
         {% if zabbix_server | length > 0 %}echo "zabbix-agent: $(systemctl is-active zabbix-agent) $(dpkg-query -W -f='${Version}' zabbix-agent)"{% endif %}
       register: check
@@ -507,6 +527,7 @@
           - "'throw-away cert after revoke: FAILURE' in check.stdout"
           - "'test cert after revoke: SUCCESS' in check.stdout"
           - "'(enough)' in check.stdout"
+          - "'server cert days left: ' in check.stdout and '(ok)' in check.stdout"
           - "'freeradius: active' in check.stdout"
         fail_msg: "A check failed - see the result above and {{ d }}/check-*.log"
       when: not ansible_check_mode
