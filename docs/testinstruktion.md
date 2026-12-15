@@ -24,7 +24,9 @@ med ganska låg effekt, så var i samma rum eller nära.
 ## Det här får du av oss
 
 1. **Ditt certifikat**: en fil `<användarnamn>.p12`, t.ex. `sa0bxi@ab.amprid.se.p12`. Den innehåller din personliga nyckel och är skyddad
-   med ett lösenord.
+   med ett lösenord. Du får ett eget certifikat för **varje enhet** (telefon, laptop osv.), så att
+   en enhet som kommer bort kan spärras utan att de andra påverkas. Använd varje fil bara på den
+   enhet den är gjord för.
 2. **Lösenordet** till `.p12`-filen. Det skickas separat från filen, aldrig i samma meddelande.
 3. **CA-certifikatet** som bevisar att det är vår server du pratar med:
    `ca.crt` (för Android och Windows) och `ca.pem` (för Linux).
@@ -168,18 +170,23 @@ Vi kan se i loggen om din inloggning nådde servern och varför den eventuellt n
 - CA:n (amproamCA) finns på båda RADIUS-servrarna i `/root/amproam-ca` (bara root). Den skapades
   en gång med `files/amproam-ca.sh` och behövs där för spärrlistan (se `radius.yml`). Den gamla
   test-CA:n ligger kvar i `/root/amproam-test-ca` tills den tas bort.
-- Nytt certifikat: `sudo bash amproam-user-cert.sh <användarnamn>`, sedan
-  `sudo python3 amproam-profiles.py <användarnamn>` (båda skripten finns i `files/` i repot). Filerna hamnar i `/root/amproam-ca/users/<användarnamn>/`:
+- Ett certifikat **per enhet**. Nytt certifikat: `sudo bash amproam-user-cert.sh <användarnamn> <enhet>`,
+  sedan `sudo python3 amproam-profiles.py <användarnamn> <enhet>` (båda skripten finns i `files/` i
+  repot). `<enhet>` är ett kort namn med små bokstäver, siffror och `-`, t.ex. `telefon`, `laptop`,
+  `ipad`, `laptop-2`. Identiteten (CN) är samma på alla användarens enheter; enhetens namn står i
+  OU-fältet och varje certifikat har eget serienummer. Filerna hamnar i
+  `/root/amproam-ca/users/<användarnamn>/<enhet>/`:
   `<användarnamn>.p12`, `p12-password`, `<användarnamn>.pem`, `ca.crt`, `ca.pem`, `amproam-<användarnamn>.mobileconfig`
   och `amproam.xml`. Det andra skriptet skriver ut CA-certifikatets fingeravtryck för Windows.
   Certifikatet gäller ett år.
 - Utfärda alltid på **samma** RADIUS-server: serienumret (`ca.srl`) delas inte mellan servrarna.
 - Lämna ut filerna på ett säkert sätt, och lösenordet (`p12-password`) **separat**.
 - Spärra ett certifikat på **båda** RADIUS-servrarna:
-  `sudo amproam-crl revoke <användarnamn> keyCompromise` på servern där det utfärdades; skriptet skriver
+  `sudo amproam-crl revoke <användarnamn>/<enhet> keyCompromise` på servern där det utfärdades; skriptet skriver
   då ut kommandot med serienumret för den andra servern. Orsaker: `unspecified`, `keyCompromise`,
   `affiliationChanged`, `superseded`, `cessationOfOperation`. `sudo amproam-crl status` visar
-  spärrlistan.
+  spärrlistan. Bara den enhetens certifikat spärras; användarens andra enheter fungerar som förut.
+  Äldre certifikat utan enhet (`users/<användarnamn>/`) spärras med `revoke <användarnamn>`.
 - Spärrlistan förnyas automatiskt varje dag (systemd-timern `amproam-crl.timer`). Om den skulle
   gå ut fungerar **inga** inloggningar. Nästa förnyelsedatum (Unix-tid) står i
   `/var/lib/amproam/crl-next-update`. Serverns certifikat gäller två år; dess slutdatum står i

@@ -35,7 +35,7 @@ Sets up a FreeRADIUS 3 server (Ubuntu 24.04 / Debian 12+) for the access points:
 - certificates in `/etc/freeradius/3.0/certs/amproam`, copied from a bundle that is moved from a
   working server with `scp -3` (it never stays on the control machine)
 - a revocation list (CRL) made on each server from its own copy of the CA (`/root/amproam-ca`)
-  by `amproam-crl`, renewed by a daily timer; revoke with `sudo amproam-crl revoke <name|serial>`
+  by `amproam-crl`, renewed by a daily timer; revoke with `sudo amproam-crl revoke <name/device|serial>`
   on every server
 - the CRL's next-update date and the server certificate's end date in `/var/lib/amproam/`
   (Unix time, for monitoring: if either runs out, all logins fail)
@@ -47,9 +47,10 @@ Sets up a FreeRADIUS 3 server (Ubuntu 24.04 / Debian 12+) for the access points:
 The CA is created once, as root on the first server, with `files/amproam-ca.sh`: it writes
 `/root/amproam-ca` (CA, server certificate, test client) and the bundle
 `amproam-radius-bundle.tar`. Copy `/root/amproam-ca` to the other servers as well (the CRL is
-made from it). User certificates: `files/amproam-user-cert.sh <amprid username>`, then
-`files/amproam-profiles.py <amprid username>` for Apple and Windows profiles, always on the same
-server (the serial counter is not shared).
+made from it). User certificates, one per device: `files/amproam-user-cert.sh <amprid username> <device>`,
+then `files/amproam-profiles.py <amprid username> <device>` for Apple and Windows profiles, always on
+the same server (the serial counter is not shared). A lost device is revoked on its own
+(`amproam-crl revoke <amprid username>/<device>`); the user's other devices keep working.
 
 Run `radius.yml` first on a new server, then `ap.yml` for it so it learns the access points.
 

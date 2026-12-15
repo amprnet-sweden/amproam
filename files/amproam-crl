@@ -3,8 +3,10 @@
 # Installed by radius.yml as /usr/local/sbin/amproam-crl. Run as root:
 #   amproam-crl refresh                  new CRL only when needed (daily timer runs this)
 #   amproam-crl refresh --force          new CRL now
-#   amproam-crl revoke <name|serial> [reason]
-#                                        revoke users/<name>/<name>.pem, or a serial number (hex)
+#   amproam-crl revoke <name/device|name|serial> [reason]
+#                                        revoke users/<name>/<device>/<name>.pem (one device),
+#                                        users/<name>/<name>.pem (older single certificate),
+#                                        or a serial number (hex)
 #                                        reason: unspecified keyCompromise affiliationChanged
 #                                                superseded cessationOfOperation (default unspecified)
 #   amproam-crl status                   CRL dates and revoked serial numbers
@@ -100,21 +102,29 @@ refresh() {
 }
 
 revoke() {
-  local arg=${1:?usage: amproam-crl revoke <name|serial> [reason]} reason=${2:-unspecified} pem="" serial subject expiry
+  local arg=${1:?usage: amproam-crl revoke <name/device|name|serial> [reason]} reason=${2:-unspecified} pem="" serial subject expiry devs
+  local name=${arg%%/*} dev=""
+  [[ "$arg" == */* ]] && dev=${arg#*/}
   case "$reason" in unspecified|keyCompromise|affiliationChanged|superseded|cessationOfOperation) ;;
     *) die "unknown reason '$reason'";; esac
   init_db
-  if [ -r "$CA/users/$arg/$arg.pem" ]; then
+  if [ -n "$dev" ]; then
+    [[ "$dev" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || die "'$dev' is not a device name"
+    [ -r "$CA/users/$name/$dev/$name.pem" ] || die "no certificate users/$name/$dev/$name.pem"
+    pem="$CA/users/$name/$dev/$name.pem"
+  elif [ -r "$CA/users/$arg/$arg.pem" ]; then
     pem="$CA/users/$arg/$arg.pem"
   elif [[ "$arg" =~ ^[0-9A-Fa-f]+$ ]]; then
     serial=$(echo "$arg" | tr a-f A-F)
     [ $(( ${#serial} % 2 )) -eq 0 ] || serial="0$serial"
-    for f in "$CA"/*.pem "$CA"/users/*/*.pem; do
+    for f in "$CA"/*.pem "$CA"/users/*/*.pem "$CA"/users/*/*/*.pem; do
       [ -r "$f" ] || continue
       openssl x509 -in "$f" -noout 2>/dev/null || continue
       [ "$(openssl x509 -in "$f" -noout -serial | cut -d= -f2)" = "$serial" ] && { pem=$f; break; }
     done
   else
+    devs=$(cd "$CA/users/$arg" 2>/dev/null && for d in */; do [ -r "$d$arg.pem" ] && printf ' %s/%s' "$arg" "${d%/}"; done || true)
+    [ -n "$devs" ] && die "give the device too:$devs"
     die "no certificate users/$arg/$arg.pem and '$arg' is not a serial number"
   fi
   if [ -n "$pem" ]; then
@@ -157,5 +167,5 @@ case "${1:-}" in
   refresh) refresh "${2:-}"; echo OK;;
   revoke)  shift; revoke "$@"; echo OK;;
   status)  status; echo OK;;
-  *) echo "usage: amproam-crl refresh [--force] | revoke <name|serial> [reason] | status"; exit 1;;
+  *) echo "usage: amproam-crl refresh [--force] | revoke <name/device|name|serial> [reason] | status"; exit 1;;
 esac

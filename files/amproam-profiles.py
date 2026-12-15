@@ -2,9 +2,10 @@
 """amproam: ready-made Wi-Fi profiles for Apple devices and Windows.
 
 Run as root on the server that holds the CA, AFTER amproam-user-cert.sh:
-    sudo python3 amproam-profiles.py <amprid username>        e.g.  sa0bxi@ab.amprid.se
+    sudo python3 amproam-profiles.py <amprid username> <device>   e.g.  sa0bxi@ab.amprid.se laptop
+    (without <device>: an older single certificate in <CA>/users/<username>/)
 
-Reads   <CA>/users/<username>/: <username>.p12, <username>.pem, p12-password and ca.pem
+Reads   <CA>/users/<username>/<device>/: <username>.p12, <username>.pem, p12-password and ca.pem
         (CA = /root/amproam-ca; another CA, e.g. the old test CA: sudo AMPROAM_CA=... python3 ...)
         The identity in the profile is taken from the certificate (CN and e-mail field must both
         be the username); the script also checks that the .p12 holds that same certificate and
@@ -45,8 +46,10 @@ def fail(msg):
     sys.exit(1)
 
 
-def apple_profile(ident, ca_der, p12):
+def apple_profile(ident, ca_der, p12, device=None):
     base = f"{ID_PREFIX}." + re.sub(r"[^a-z0-9.-]", "-", ident)   # reverse-DNS style, no @
+    if device:
+        base += f".{device}"
     ca_uuid, cert_uuid, wifi_uuid = (str(uuid.uuid4()).upper() for _ in range(3))
     ca_payload = {
         "PayloadType": "com.apple.security.root",
@@ -169,20 +172,23 @@ def cert_identity(pem_path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        fail("usage: amproam-profiles.py <amprid username, e.g. sa0bxi@ab.amprid.se>")
+    if len(sys.argv) not in (2, 3):
+        fail("usage: amproam-profiles.py <amprid username> <device>, e.g. sa0bxi@ab.amprid.se laptop")
     ident = sys.argv[1]
+    device = sys.argv[2] if len(sys.argv) == 3 else None
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}@([a-z0-9-]+\.)*amprid\.se", ident):
         fail("Username must look like name@ab.amprid.se (same as amproam-user-cert.sh)")
+    if device is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", device):
+        fail("Device must be a short name: lowercase letters, digits and - (same as amproam-user-cert.sh)")
     ca_dir = os.environ.get("AMPROAM_CA", "/root/amproam-ca")
-    udir = os.path.join(ca_dir, "users", ident)
+    udir = os.path.join(ca_dir, "users", ident, *([device] if device else []))
     p12_path = os.path.join(udir, f"{ident}.p12")
     pem_path = os.path.join(udir, f"{ident}.pem")
     pw_path = os.path.join(udir, "p12-password")
     ca_path = os.path.join(udir, "ca.pem")
     for p in (p12_path, pem_path, pw_path, ca_path):
         if not os.path.isfile(p):
-            fail(f"Missing {p} - run amproam-user-cert.sh {ident} first")
+            fail(f"Missing {p} - run amproam-user-cert.sh {ident} {device or '<device>'} first")
 
     # The identity comes from the certificate itself
     cns, emails = cert_identity(pem_path)
@@ -211,7 +217,7 @@ def main():
     os.umask(0o077)
     mc_name = f"amproam-{ident}.mobileconfig"
     with open(os.path.join(udir, mc_name), "wb") as f:
-        plistlib.dump(apple_profile(ident, ca_der, p12), f, fmt=plistlib.FMT_XML, sort_keys=False)
+        plistlib.dump(apple_profile(ident, ca_der, p12, device), f, fmt=plistlib.FMT_XML, sort_keys=False)
     with open(os.path.join(udir, "amproam.xml"), "w") as f:
         f.write(windows_profile(ca_sha1))
 
