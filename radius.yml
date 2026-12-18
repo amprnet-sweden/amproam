@@ -27,9 +27,16 @@
 #     written to /var/lib/amproam/server-cert-not-after (644) for Zabbix; the certificate itself
 #     stays readable for root and FreeRADIUS only
 #   - clients.d/ included (ap.yml writes one file per access point there)
+#   - eduroam: the national servers (IPv4 + IPv6) are RADIUS clients in clients.d/eduroam.conf,
+#     written on the server from /root/amproam/eduroam.secret (typed in by hand, never on the PC;
+#     the run stops if it is missing). Message-Authenticator required. Status-Server is answered.
+#     Policy amproam_eduroam_realm (policy.d/amproam_eduroam, first in authorize): from eduroam
+#     only user@amprid.se and user@<subdomain>.amprid.se are checked (accept/reject), every other
+#     realm is rejected at once. Our own access points are not affected.
 #   - login log /var/log/amproam/auth.log: one line per accept/reject, UTC, monthly, 6 kept
 #   - Zabbix agent 7.0 from the official Zabbix repository, answering only the Zabbix server
 #   - checks at the end with eapol_test: test cert ACCEPTED, no cert REJECTED, PEAP refused,
+#     as if from eduroam (127.0.0.2): realm ab.amprid.se ACCEPTED, other realm REJECTED, Status-Server answers,
 #     and a throw-away cert (random serial, valid 1 day) ACCEPTED, then revoked, then REJECTED
 #
 # Variables (inventory, [radius_servers:vars] or per host):
@@ -149,6 +156,43 @@
         owner: root
         group: freerad
         mode: "0750"
+
+    # ---------- eduroam: the national servers as RADIUS clients ----------
+    # The shared secret is typed in by hand on each server (/root/amproam/eduroam.secret,
+    # root 600) and is never on the PC. The client file is written ON the server from it.
+    - name: eduroam secret on this server
+      ansible.builtin.stat:
+        path: "{{ d }}/eduroam.secret"
+      register: edu_secret
+
+    - name: Stop if the eduroam secret is missing
+      ansible.builtin.assert:
+        that: edu_secret.stat.exists and edu_secret.stat.size > 0
+        fail_msg: "{{ d }}/eduroam.secret is missing on {{ inventory_hostname }} - put it there first (eduroam-secret.sh)"
+
+    - name: eduroam national servers are RADIUS clients (clients.d/eduroam.conf, secret read on the server)
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          S=$(cat {{ d }}/eduroam.secret)
+          if grep -q '["\\]' {{ d }}/eduroam.secret; then echo "the secret contains a quote or backslash - not supported"; exit 1; fi
+          t=$(mktemp {{ d }}/eduroam-clients.XXXXXX)
+          {
+            echo "# eduroam national RADIUS servers ({{ eduroam_servers }}) - written by radius.yml (amproam-ap)"
+            echo "# Secret from {{ d }}/eduroam.secret. shortname eduroam = policy amproam_eduroam_realm applies."
+          {% for a in eduroam_addrs %}
+            printf 'client eduroam-%s {\n\t%s = %s\n\tsecret = "%s"\n\tshortname = eduroam\n\tnas_type = other\n\trequire_message_authenticator = yes\n}\n' '{{ loop.index }}' '{{ "ipv6addr" if ":" in a else "ipaddr" }}' '{{ a }}' "$S"
+          {% endfor %}
+            # Loopback stand-in for the checks at the end (eapol_test -A 127.0.0.2), localhost secret
+            printf 'client eduroam-selftest {\n\tipaddr = 127.0.0.2\n\tsecret = "%s"\n\tshortname = eduroam\n\tnas_type = other\n\trequire_message_authenticator = yes\n}\n' "$(cat {{ d }}/radius-localhost.secret)"
+          } > "$t"
+          unset S
+          chown root:freerad "$t"; chmod 640 "$t"
+          f={{ fr }}/clients.d/eduroam.conf
+          if [ -f "$f" ] && cmp -s "$t" "$f"; then rm -f "$t"; else mv -f "$t" "$f"; echo changed; fi
+      register: edu_clients
+      changed_when: "'changed' in edu_clients.stdout"
+      notify: Check and restart FreeRADIUS
 
     # ---------- Certificates ----------
     - name: Unpack a certificate bundle copied to the home directory (new server)
@@ -388,6 +432,52 @@
       changed_when: "'inserted' in authlog_lines.stdout"
       notify: Check and restart FreeRADIUS
 
+    # ---------- eduroam: which realms we answer for ----------
+    - name: Policy amproam_eduroam_realm (from eduroam only amprid.se and its subdomains)
+      ansible.builtin.copy:
+        dest: "{{ fr }}/policy.d/amproam_eduroam"
+        owner: root
+        group: freerad
+        mode: "0640"
+        content: |
+          {% raw %}# amproam - written by radius.yml (amproam-ap)
+          # Requests from the eduroam national servers (clients with shortname "eduroam",
+          # clients.d/eduroam.conf) are always answered here, never proxied:
+          #   user@amprid.se or user@<any subdomain>.amprid.se -> normal EAP-TLS check (accept/reject)
+          #   any other realm, or no User-Name                  -> reject at once
+          # Requests from our own access points are not affected.
+          amproam_eduroam_realm {
+          	if ("%{client:shortname}" == "eduroam") {
+          		if (!(&User-Name =~ /@([a-z0-9-]+\.)*amprid\.se$/i)) {
+          			update request {
+          				&Module-Failure-Message := "eduroam: realm not served here"
+          			}
+          			reject
+          		}
+          	}
+          }{% endraw %}
+      notify: Check and restart FreeRADIUS
+
+    # First thing in authorize. Count first: 1 = already done, 0 = insert, anything else = stop.
+    - name: Realm policy first in authorize (sites-available/default)
+      ansible.builtin.shell: |
+        set -e
+        f={{ fr }}/sites-available/default
+        n=$(grep -cE '^[[:space:]]*amproam_eduroam_realm[[:space:]]*$' "$f" || true)
+        if [ "$n" = 1 ]; then exit 0; fi
+        if [ "$n" != 0 ]; then echo "found $n amproam_eduroam_realm lines in $f, expected 0 or 1 - not touching it"; exit 1; fi
+        [ "$(grep -c '^authorize {' "$f")" = 1 ] || { echo "unexpected layout of $f - not touching it"; exit 1; }
+        cp -a "$f" {{ d }}/sites-default.before-eduroam
+        awk '{ print }
+             /^authorize \{/ { print "\t# amproam: from eduroam only amprid.se and its subdomains (radius.yml)\n\tamproam_eduroam_realm" }' \
+          {{ d }}/sites-default.before-eduroam > "$f.new"
+        cat "$f.new" > "$f"; rm -f "$f.new"
+        [ "$(grep -cE '^[[:space:]]*amproam_eduroam_realm[[:space:]]*$' "$f")" = 1 ] || { cp -a {{ d }}/sites-default.before-eduroam "$f"; echo "insert failed - restored"; exit 1; }
+        echo inserted
+      register: edu_policy_line
+      changed_when: "'inserted' in edu_policy_line.stdout"
+      notify: Check and restart FreeRADIUS
+
     - name: Directory for the FreeRADIUS drop-in
       ansible.builtin.file:
         path: /etc/systemd/system/freeradius.service.d
@@ -483,6 +573,14 @@
         echo "with test cert: $(tail -n 1 {{ d }}/check-tls.log)"
         echo "without cert: $(tail -n 1 {{ d }}/check-nocert.log)"
         if grep -q "(PEAP) selected" {{ d }}/check-peap.log; then echo "PEAP: ACCEPTED"; else echo "PEAP: refused"; fi
+        # eduroam: same test cert, sent as if from the national servers (client 127.0.0.2, shortname eduroam)
+        for r in ab.amprid.se amprnet.se; do
+          sed "s/amproam-check@amprnet.se/amproam-check@$r/" {{ d }}/check-tls.conf > {{ d }}/check-edu-$r.conf
+          eapol_test -c {{ d }}/check-edu-$r.conf -a 127.0.0.1 -A 127.0.0.2 -p 1812 -s "$S" > {{ d }}/check-edu-$r.log 2>&1 || true
+        done
+        echo "eduroam realm ab.amprid.se: $(tail -n 1 {{ d }}/check-edu-ab.amprid.se.log)"
+        echo "eduroam other realm: $(tail -n 1 {{ d }}/check-edu-amprnet.se.log)"
+        if echo 'Message-Authenticator = 0x00' | radclient -t 3 -r 1 127.0.0.1:1812 status "$S" >/dev/null 2>&1; then echo "Status-Server: answers"; else echo "Status-Server: NO ANSWER"; fi
         # Revocation: throw-away cert (random serial, does not touch the CA serial file, valid 1 day)
         R=$(mktemp -d {{ d }}/crlcheck.XXXXXX)
         SER="1$(openssl rand -hex 15)"
@@ -522,6 +620,9 @@
           - "'with test cert: SUCCESS' in check.stdout"
           - "'without cert: FAILURE' in check.stdout"
           - "'PEAP: refused' in check.stdout"
+          - "'eduroam realm ab.amprid.se: SUCCESS' in check.stdout"
+          - "'eduroam other realm: FAILURE' in check.stdout"
+          - "'Status-Server: answers' in check.stdout"
           - "'before revoke: SUCCESS' in check.stdout"
           - "'revoke: in CRL' in check.stdout"
           - "'throw-away cert after revoke: FAILURE' in check.stdout"
