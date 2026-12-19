@@ -105,6 +105,14 @@ network is actually connected to eduroam.
 - [`docs/ap-modeller/`](docs/ap-modeller/) - how other access point models are configured
   against the amproam RADIUS servers; contributions welcome
 
+## Access point evaluation (English)
+
+- [`ap-utvardering/`](ap-utvardering/) - pre-study of access point models
+  (`AMPROAM-preliminary-study.pdf`, 16 December 2026) and the offline Python toolkit v0.2.0:
+  hardware list (`data/hardware.json`, `data/hardware-v0.2.0.csv`), OpenWrt configuration
+  previews, lab test plan. The pre-study describes the first design (guest SSID, VLANs,
+  accounting, gateway firewall); v0.2.0 follows the current requirements, see its `CHANGELOG.md`.
+
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE).

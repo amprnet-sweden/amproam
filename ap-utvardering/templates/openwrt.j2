@@ -1,0 +1,30 @@
+
+# AMPROAM wireless configuration preview
+# Device: {{ device_id }}
+# Country: {{ country }}
+# Routed access point - no upstream VLANs
+# Lab only - interfaces disabled
+
+{% for ssid in ssids %}
+config wifi-iface 'amproam_{{ loop.index }}'
+    option device '{{ radio }}'
+    option mode 'ap'
+    option network 'amproam'
+    option ssid {{ ssid.name | uci_quote }}
+    option disabled '1'
+    option isolate '{{ 1 if ssid.client_isolation else 0 }}'
+    option encryption 'wpa2+ccmp'
+    option auth_server {{ ssid.radius.primary | uci_quote }}
+    option auth_port '{{ ssid.radius.authentication_port }}'
+    option auth_secret '${{ ssid.radius.secret_reference }}'
+    # Candidate RADIUS source binding - lab validation required
+    list hostapd_bss_options 'radius_client_addr={{ topology.uplink_cidr.split("/")[0] }}'
+    # Candidate failover settings - lab validation required
+    list hostapd_bss_options 'auth_server_addr={{ ssid.radius.secondary }}'
+    list hostapd_bss_options 'auth_server_port={{ ssid.radius.authentication_port }}'
+    list hostapd_bss_options 'auth_server_shared_secret=${{ ssid.radius.secret_reference }}'
+    # EAP-TLS enforcement belongs to RADIUS server policy
+    # Expected client certificate server name: {{ ssid.radius.expected_server_name }}
+
+
+{% endfor %}
